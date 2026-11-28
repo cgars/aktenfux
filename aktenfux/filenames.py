@@ -13,6 +13,7 @@ _MAX_STEM_LENGTH = 120
 # If you need to support additional Unicode characters, extend this pattern.
 _SAFE_PATTERN = re.compile(r"[^\w\s\-_.äöüÄÖÜß]", re.UNICODE)
 _WHITESPACE_PATTERN = re.compile(r"\s+")
+_PATH_SEPARATOR_PATTERN = re.compile(r"[\\/]+")
 
 
 def sanitize_component(value: str) -> str:
@@ -77,6 +78,29 @@ def make_suggested_folder(category: str, correspondent: str | None, topic: str) 
         short_topic = " ".join(topic.split()[:2])
         parts.append(sanitize_path_component(short_topic))
     return "/".join(p for p in parts if p)
+
+
+def category_to_archive_folder(category: str) -> str:
+    """Return the deterministic archive folder name for *category*."""
+    folder = sanitize_path_component(category)
+    if not folder:
+        raise ValueError("Category does not map to a usable archive folder.")
+    return folder
+
+
+def category_scoped_archive_folder(category: str, suggested_folder: str) -> str:
+    """Build a category-scoped archive folder from sidecar metadata.
+
+    The top-level component is always derived from *category*.
+    Lower-level components are retained from *suggested_folder* through
+    sanitization, excluding its untrusted top-level component.
+    """
+    top_level = category_to_archive_folder(category)
+    parts = [segment for segment in _PATH_SEPARATOR_PATTERN.split(suggested_folder or "") if segment]
+    sanitized = [sanitize_path_component(part) for part in parts]
+    sanitized = [part for part in sanitized if part]
+    lower_levels = sanitized[1:] if sanitized else []
+    return "/".join([top_level, *lower_levels])
 
 
 def resolve_collision(target: Path) -> Path:

@@ -16,6 +16,7 @@ from unicodedata import normalize
 from pydantic import ValidationError
 
 from aktenfux.config import AktenfuxConfig
+from aktenfux.filenames import category_scoped_archive_folder, category_to_archive_folder
 from aktenfux.schema import SidecarDocument
 from aktenfux.storage import paths_overlap, sha256_stream, sidecar_path_for
 
@@ -40,12 +41,16 @@ class FindingKind(StrEnum):
     PATH_MISMATCH = "path_mismatch"
     STATUS_MISMATCH = "status_mismatch"
     HASH_MISMATCH = "hash_mismatch"
+    CATEGORY_NOT_ALLOWED = "category_not_allowed"
+    CATEGORY_FOLDER_MISMATCH = "category_folder_mismatch"
+    CATEGORY_PREVIEW_COLLISION = "category_preview_collision"
 
 
 @dataclass(frozen=True)
 class ArchiveFinding:
     kind: FindingKind
     relative_path: Path
+    preview_relative_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -143,7 +148,12 @@ def _open_archive_file(root: Path, path: Path) -> Iterator[BinaryIO]:
             raise OSError("Archive entry changed during read.")
 
 
-def _inspect_pair(root: Path, pdf: Path, sidecar: Path) -> list[ArchiveFinding]:
+def _inspect_pair(
+    root: Path,
+    pdf: Path,
+    sidecar: Path,
+    allowed_categories: list[str],
+) -> list[ArchiveFinding]:
     pdf_relative = pdf.relative_to(root)
     reading = sidecar
     try:
@@ -172,7 +182,72 @@ def _inspect_pair(root: Path, pdf: Path, sidecar: Path) -> list[ArchiveFinding]:
         findings.append(ArchiveFinding(FindingKind.STATUS_MISMATCH, pdf_relative))
     if document.sha256.lower() != digest:
         findings.append(ArchiveFinding(FindingKind.HASH_MISMATCH, pdf_relative))
+    findings.extend(_category_findings(root, pdf, document, allowed_categories))
     return findings
+
+
+def _category_findings(
+    root: Path,
+    pdf: Path,
+    document: SidecarDocument,
+    allowed_categories: list[str],
+) -> list[ArchiveFinding]:
+    findings: list[ArchiveFinding] = []
+    category = document.category.strip()
+    if category not in allowed_categories:
+        findings.append(ArchiveFinding(FindingKind.CATEGORY_NOT_ALLOWED, pdf.relative_to(root)))
+        return findings
+
+    try:
+        expected_top_level = category_to_archive_folder(category)
+    except ValueError:
+        findings.append(ArchiveFinding(FindingKind.CATEGORY_NOT_ALLOWED, pdf.relative_to(root)))
+        return findings
+    pdf_relative = pdf.relative_to(root)
+    actual_top_level = pdf_relative.parts[0] if len(pdf_relative.parts) > 1 else None
+    if actual_top_level != expected_top_level:
+        preview = _category_preview_path(root, pdf, document, allowed_categories)
+        findings.append(
+            ArchiveFinding(
+                FindingKind.CATEGORY_FOLDER_MISMATCH,
+                pdf_relative,
+                preview_relative_path=preview,
+            )
+        )
+        if preview is not None and (root / preview).exists():
+            findings.append(
+                ArchiveFinding(
+                    FindingKind.CATEGORY_PREVIEW_COLLISION,
+                    pdf_relative,
+                    preview_relative_path=preview,
+                )
+            )
+    return findings
+
+
+def _category_preview_path(
+    root: Path,
+    pdf: Path,
+    document: SidecarDocument,
+    allowed_categories: list[str],
+) -> Path | None:
+    category = document.category.strip()
+    if category not in allowed_categories:
+        return None
+    filename = document.suggested_filename.strip()
+    if not filename:
+        return None
+    if Path(filename).name != filename or filename in {".", ".."}:
+        return None
+    try:
+        relative_target = Path(
+            category_scoped_archive_folder(category, document.suggested_folder)
+        ) / filename
+    except ValueError:
+        return None
+    if relative_target == pdf.relative_to(root):
+        return None
+    return relative_target
 
 
 def check_archive(config: AktenfuxConfig) -> ArchiveCheckResult:
@@ -231,7 +306,7 @@ def check_archive(config: AktenfuxConfig) -> ArchiveCheckResult:
                 if pdf.suffix != ".pdf" or sidecar.name != sidecar_path_for(pdf).name:
                     findings.append(ArchiveFinding(FindingKind.NONCANONICAL_PAIR, pdf.relative_to(root)))
                     continue
-                pair_findings = _inspect_pair(root, pdf, sidecar)
+                pair_findings = _inspect_pair(root, pdf, sidecar, config.allowed_top_level_categories)
                 findings.extend(pair_findings)
                 verified_pairs += not pair_findings
 
