@@ -262,6 +262,7 @@ def _process_all_in_review(
     *,
     should_skip: Callable[[object], bool] | None = None,
     skip_message: str | None = None,
+    skipped_exceptions: tuple[type[Exception], ...] = (),
 ) -> None:
     """Apply *operation* to every document currently in *cfg.review_path*.
 
@@ -292,6 +293,9 @@ def _process_all_in_review(
         except FileNotFoundError as exc:
             err_console.print(f"[red]Error:[/red] {exc}")
             errors += 1
+        except skipped_exceptions as exc:
+            console.print(f"[yellow]↷ Skipped (approval blocked): {sidecar.id} — {exc}[/yellow]")
+            skipped += 1
     if errors:
         raise typer.Exit(1)
     if skipped:
@@ -317,7 +321,7 @@ def approve(
     _setup_logging(verbose)
     cfg = _load_config(config_path, dry_run)
 
-    from aktenfux.main import approve_document  # noqa: PLC0415
+    from aktenfux.main import ApprovalValidationError, approve_document  # noqa: PLC0415
 
     if all_docs and doc_id is not None:
         err_console.print("[red]Error:[/red] Use either a document ID or --all, not both.")
@@ -334,6 +338,7 @@ def approve(
                 and not sidecar.document_integrity.possible_multi_document_scan
             ),
             skip_message="Skipped (manual review required)",
+            skipped_exceptions=(ApprovalValidationError,),
         )
         return
 
@@ -345,7 +350,7 @@ def approve(
         approve_document(doc_id, cfg)
         if not cfg.dry_run:
             console.print(f"[green]✓[/green] Approved: {doc_id}")
-    except FileNotFoundError as exc:
+    except (ApprovalValidationError, FileNotFoundError) as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(1) from exc
 
@@ -649,6 +654,11 @@ def archive_check(
             label = repr(finding.relative_path.as_posix())
             if len(label) > 240:
                 label = label[:237] + "..."
+            if finding.preview_relative_path is not None:
+                preview = repr(finding.preview_relative_path.as_posix())
+                if len(preview) > 240:
+                    preview = preview[:237] + "..."
+                label = f"{label} -> {preview}"
             console.print(f"  {finding.kind}: {label}", markup=False, highlight=False)
     if result.findings:
         raise typer.Exit(1)

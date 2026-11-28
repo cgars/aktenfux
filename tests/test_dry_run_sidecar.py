@@ -114,3 +114,23 @@ class TestDryRunSidecar:
             assert not any(config.dry_run_path.glob("*.json")), (
                 "No sidecar should be written to dry_run folder in non-dry-run mode"
             )
+
+    @patch("aktenfux.main.analyze_document")
+    @patch("aktenfux.main.extract_text", return_value="Some invoice text " * 50)
+    def test_processing_keeps_non_allowed_category_in_sidecar(
+        self, mock_extract, mock_analyze, tmp_path
+    ):
+        analysis = _fake_analysis()
+        analysis.category = "Invoices"
+        mock_analyze.return_value = (analysis, [])
+        config = _make_config(tmp_path, dry_run=False)
+        config.allowed_top_level_categories = ["Taxes"]
+        pdf = self._make_pdf(config.inbox_path)
+
+        _process_single(pdf, config)
+
+        archived_pdf = config.review_path / analysis.suggested_filename
+        sidecar = SidecarDocument.model_validate_json(
+            sidecar_path_for(archived_pdf).read_text(encoding="utf-8")
+        )
+        assert sidecar.category == "Invoices"

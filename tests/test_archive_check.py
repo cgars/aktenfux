@@ -35,7 +35,14 @@ def _pdf(path: Path) -> Path:
     return path
 
 
-def _pair(path: Path, **updates) -> Path:
+def _pair(
+    path: Path,
+    *,
+    category: str = "Other",
+    suggested_folder: str | None = None,
+    suggested_filename: str | None = None,
+    **updates,
+) -> Path:
     pdf = _pdf(path)
     fields = {
         "id": "synthetic-document",
@@ -43,6 +50,9 @@ def _pair(path: Path, **updates) -> Path:
         "original_path": str(pdf),
         "sha256": sha256_file(pdf),
         "status": "approved",
+        "category": category,
+        "suggested_folder": suggested_folder if suggested_folder is not None else category,
+        "suggested_filename": suggested_filename if suggested_filename is not None else pdf.name,
     }
     fields.update(updates)
     write_sidecar(SidecarDocument(**fields), pdf)
@@ -58,8 +68,16 @@ def _snapshot(workspace: Path):
 
 def test_cli_checks_nested_archive_without_writing_or_calling_services(workspace):
     config, config_path = workspace
-    good = _pair(config.archive_path / "Invoices" / "2026" / "sample.pdf")
-    changed = _pair(config.archive_path / "broken [red]  sample.pdf")
+    good = _pair(
+        config.archive_path / "Invoices" / "2026" / "sample.pdf",
+        category="Invoices",
+        suggested_folder="Invoices/2026",
+    )
+    changed = _pair(
+        config.archive_path / "Invoices" / "broken [red]  sample.pdf",
+        category="Invoices",
+        suggested_folder="Invoices",
+    )
     changed.write_bytes(changed.read_bytes() + b"\n% changed")
     before = _snapshot(config.base_dir)
 
@@ -106,7 +124,11 @@ def test_cli_distinguishes_empty_from_missing_archive(workspace):
 
 def test_cli_verifies_current_sidecar_without_schema_version(workspace):
     config, config_path = workspace
-    _pair(config.archive_path / "sample.pdf")
+    _pair(
+        config.archive_path / "Other" / "sample.pdf",
+        category="Other",
+        suggested_folder="Other",
+    )
 
     result = CliRunner().invoke(app, ["archive-check", "--config", str(config_path)])
 
@@ -125,8 +147,19 @@ def test_reports_incomplete_malformed_and_stale_pairs(workspace):
     invalid.with_suffix(".json").write_text("{ invalid", encoding="utf-8")
     oversized = _pdf(archive / "oversized.pdf")
     oversized.with_suffix(".json").write_bytes(b" " * (1024 * 1024 + 1))
-    _pair(archive / "old-path.pdf", current_path="old-workspace/old-path.pdf", status="review")
-    _pair(archive / "bad-hash.pdf", sha256="unknown")
+    _pair(
+        archive / "Other" / "old-path.pdf",
+        category="Other",
+        suggested_folder="Other",
+        current_path="old-workspace/old-path.pdf",
+        status="review",
+    )
+    _pair(
+        archive / "Other" / "bad-hash.pdf",
+        category="Other",
+        suggested_folder="Other",
+        sha256="unknown",
+    )
 
     result = check_archive(config)
 
@@ -210,8 +243,12 @@ def test_reports_linked_entries_without_reading_them(workspace):
 
 def test_reports_case_ambiguous_companions(workspace):
     config, _ = workspace
-    original = _pair(config.archive_path / "sample.pdf")
-    duplicate = config.archive_path / "Sample.json"
+    original = _pair(
+        config.archive_path / "Other" / "sample.pdf",
+        category="Other",
+        suggested_folder="Other",
+    )
+    duplicate = config.archive_path / "Other" / "Sample.json"
     if duplicate.exists():
         pytest.skip("Filesystem does not distinguish case variants")
     duplicate.write_bytes(original.with_suffix(".json").read_bytes())
@@ -225,7 +262,11 @@ def test_directory_read_failure_is_a_finding_and_other_pairs_continue(workspace)
     config, _ = workspace
     blocked = config.archive_path / "Unavailable"
     blocked.mkdir()
-    _pair(config.archive_path / "sample.pdf")
+    _pair(
+        config.archive_path / "Other" / "sample.pdf",
+        category="Other",
+        suggested_folder="Other",
+    )
     original_iterdir = Path.iterdir
 
     def iterdir(path):
@@ -244,7 +285,11 @@ def test_directory_read_failure_is_a_finding_and_other_pairs_continue(workspace)
 
 def test_changing_pdf_is_a_finding(workspace):
     config, _ = workspace
-    pdf = _pair(config.archive_path / "sample.pdf")
+    pdf = _pair(
+        config.archive_path / "Other" / "sample.pdf",
+        category="Other",
+        suggested_folder="Other",
+    )
     from aktenfux.storage import sha256_stream
 
     def change_after_hash(stream):
@@ -258,5 +303,78 @@ def test_changing_pdf_is_a_finding(workspace):
 
     assert result.verified_pairs == 0
     assert [(f.kind, f.relative_path) for f in result.findings] == [
-        (FindingKind.UNREADABLE_OR_CHANGED, Path("sample.pdf"))
+        (FindingKind.UNREADABLE_OR_CHANGED, Path("Other/sample.pdf"))
     ]
+
+
+def test_reports_invalid_category_and_wrong_category_folder_with_preview(workspace):
+    config, _ = workspace
+    invalid = _pair(
+        config.archive_path / "Invoices" / "invalid-category.pdf",
+        category="Legacy",
+        suggested_folder="Legacy/Test",
+        suggested_filename="invalid-category.pdf",
+    )
+    wrong = _pair(
+        config.archive_path / "Invoices" / "wrong-folder.pdf",
+        category="Taxes",
+        suggested_folder="Invoices/Test-GmbH",
+        suggested_filename="wrong-folder.pdf",
+    )
+
+    result = check_archive(config)
+
+    by_kind = Counter(f.kind for f in result.findings)
+    assert by_kind[FindingKind.CATEGORY_NOT_ALLOWED] == 1
+    assert by_kind[FindingKind.CATEGORY_FOLDER_MISMATCH] == 1
+    assert by_kind[FindingKind.PATH_MISMATCH] == 0
+    mismatch = next(f for f in result.findings if f.kind == FindingKind.CATEGORY_FOLDER_MISMATCH)
+    assert mismatch.relative_path == wrong.relative_to(config.archive_path)
+    assert mismatch.preview_relative_path == Path("Taxes/Test-GmbH/wrong-folder.pdf")
+    invalid_finding = next(f for f in result.findings if f.kind == FindingKind.CATEGORY_NOT_ALLOWED)
+    assert invalid_finding.relative_path == invalid.relative_to(config.archive_path)
+    assert invalid_finding.preview_relative_path is None
+
+
+def test_reports_preview_collision_for_wrong_category_folder(workspace):
+    config, _ = workspace
+    _pair(
+        config.archive_path / "Invoices" / "needs-fix.pdf",
+        category="Taxes",
+        suggested_folder="Invoices/Client-A",
+        suggested_filename="needs-fix.pdf",
+    )
+    _pair(
+        config.archive_path / "Taxes" / "Client-A" / "needs-fix.pdf",
+        category="Taxes",
+        suggested_folder="Taxes/Client-A",
+        suggested_filename="needs-fix.pdf",
+    )
+    before = _snapshot(config.base_dir)
+
+    result = check_archive(config)
+
+    assert Counter(f.kind for f in result.findings)[FindingKind.CATEGORY_PREVIEW_COLLISION] == 1
+    collision = next(f for f in result.findings if f.kind == FindingKind.CATEGORY_PREVIEW_COLLISION)
+    assert collision.relative_path == Path("Invoices/needs-fix.pdf")
+    assert collision.preview_relative_path == Path("Taxes/Client-A/needs-fix.pdf")
+    assert _snapshot(config.base_dir) == before
+
+
+def test_cli_show_paths_includes_preview_destination(workspace):
+    config, config_path = workspace
+    _pair(
+        config.archive_path / "Invoices" / "preview-me.pdf",
+        category="Taxes",
+        suggested_folder="Invoices/Client-B",
+        suggested_filename="preview-me.pdf",
+    )
+
+    result = CliRunner().invoke(
+        app,
+        ["archive-check", "--config", str(config_path), "--show-paths"],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "category_folder_mismatch: 'Invoices/preview-me.pdf'" in result.output
+    assert "'Taxes/Client-B/preview-me.pdf'" in result.output

@@ -7,7 +7,13 @@ from datetime import datetime
 from pathlib import Path
 
 from aktenfux.config import AktenfuxConfig
-from aktenfux.filenames import make_suggested_filename, make_suggested_folder, resolve_collision
+from aktenfux.filenames import (
+    category_scoped_archive_folder,
+    category_to_archive_folder,
+    make_suggested_filename,
+    make_suggested_folder,
+    resolve_collision,
+)
 from aktenfux.llm import analyze_document
 from aktenfux.pdf_metadata import write_pdf_metadata
 from aktenfux.pdf_text import extract_text, has_usable_text, is_ignored_file, truncate_text
@@ -26,6 +32,10 @@ logger = logging.getLogger(__name__)
 
 # Length of the hex document ID (128-bit UUID → 32 hex chars; we use 16).
 _DOC_ID_LENGTH = 16
+
+
+class ApprovalValidationError(ValueError):
+    """Approval cannot proceed until sidecar category data is fixed."""
 
 
 def _generate_id() -> str:
@@ -175,13 +185,6 @@ def _process_single(pdf: Path, config: AktenfuxConfig) -> None:
             analysis.topic,
         )
 
-    # --- Validate category ---
-    if analysis.category not in config.allowed_top_level_categories:
-        warnings.append(
-            f"Category '{analysis.category}' not in allowed list; falling back to 'Other'."
-        )
-        analysis.category = "Other"
-
     # --- Build sidecar ---
     existing_sidecar = read_sidecar(pdf)
     doc_id = existing_sidecar.id if existing_sidecar is not None else _generate_id()
@@ -287,7 +290,36 @@ def _approval_target_dir(sidecar: SidecarDocument, config: AktenfuxConfig) -> Pa
         or integrity.possible_multi_document_scan
     ):
         return config.split_path
-    return config.archive_path / sidecar.suggested_folder
+    return _archive_target_dir_for_sidecar(sidecar, config)
+
+
+def _archive_target_dir_for_sidecar(sidecar: SidecarDocument, config: AktenfuxConfig) -> Path:
+    category = sidecar.category.strip()
+    if not category or category not in config.allowed_top_level_categories:
+        allowed = ", ".join(config.allowed_top_level_categories)
+        raise ApprovalValidationError(
+            "Cannot approve archive move: sidecar category "
+            f"'{sidecar.category}' is not allowed by current config.yaml "
+            f"(allowed_top_level_categories: {allowed}). "
+            "Keep this document in _Review and either update the sidecar category "
+            "to an allowed value or update config.yaml before approving again."
+        )
+
+    category_root = config.archive_path / category_to_archive_folder(category)
+    target_dir = config.archive_path / category_scoped_archive_folder(
+        category,
+        sidecar.suggested_folder,
+    )
+    assert_within_base(target_dir, config.base_dir)
+    try:
+        target_dir.resolve().relative_to(category_root.resolve())
+    except ValueError as exc:
+        raise ApprovalValidationError(
+            "Cannot approve archive move: derived destination is outside the approved "
+            f"category folder '{category_root.relative_to(config.base_dir)}'. "
+            "Review and correct suggested_folder metadata in _Review before approving."
+        ) from exc
+    return target_dir
 
 
 def approve_document(doc_id: str, config: AktenfuxConfig) -> None:
