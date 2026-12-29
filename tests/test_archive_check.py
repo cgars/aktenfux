@@ -452,6 +452,33 @@ def test_category_preview_detects_competing_targets(workspace):
     assert all(finding.preview_relative_path is None for finding in result.findings)
 
 
+@pytest.mark.parametrize("claimed_directory", ["Client.pdf", "CLIENT.JSON", "Client.md"])
+def test_category_preview_detects_file_and_directory_claims(workspace, claimed_directory):
+    config, _ = workspace
+    _pair(config.archive_path / "Invoices" / "Client.pdf", category="Taxes")
+    _pair(
+        config.archive_path / "Other" / "nested.pdf",
+        category="Taxes",
+        suggested_folder=f"Other/{claimed_directory}",
+    )
+    _pair(config.archive_path / "Invoices" / "other.pdf", category="Taxes")
+    before = _snapshot(config.base_dir)
+
+    result = check_archive(config)
+
+    assert {
+        finding.relative_path.as_posix()
+        for finding in result.findings
+        if finding.kind == FindingKind.CATEGORY_PREVIEW_COLLISION
+    } == {"Invoices/Client.pdf", "Other/nested.pdf"}
+    assert [
+        finding.preview_relative_path
+        for finding in result.findings
+        if finding.preview_relative_path is not None
+    ] == [Path("Taxes/other.pdf")]
+    assert _snapshot(config.base_dir) == before
+
+
 def test_category_preview_rejects_a_linked_destination_folder(workspace):
     config, _ = workspace
     _pair(
