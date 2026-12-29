@@ -38,7 +38,7 @@ def _pdf(path: Path) -> Path:
 def _pair(
     path: Path,
     *,
-    category: str = "Other",
+    category: str | None = "Other",
     suggested_folder: str | None = None,
     suggested_filename: str | None = None,
     **updates,
@@ -51,7 +51,7 @@ def _pair(
         "sha256": sha256_file(pdf),
         "status": "approved",
         "category": category,
-        "suggested_folder": suggested_folder if suggested_folder is not None else category,
+        "suggested_folder": suggested_folder if suggested_folder is not None else category or "",
         "suggested_filename": suggested_filename if suggested_filename is not None else pdf.name,
     }
     fields.update(updates)
@@ -401,6 +401,18 @@ def test_category_preview_preserves_the_archived_basename(workspace):
     assert finding.preview_relative_path == Path("Taxes/Client/already-renamed.pdf")
 
 
+@pytest.mark.parametrize("category", [None, "", " Taxes", "taxes"])
+def test_archive_category_must_exactly_match_the_allowlist(workspace, category):
+    config, _ = workspace
+    _pair(config.archive_path / "Invoices" / "sample.pdf", category=category)
+
+    result = check_archive(config)
+
+    finding, = result.findings
+    assert finding.kind == FindingKind.CATEGORY_NOT_ALLOWED
+    assert finding.preview_relative_path is None
+
+
 @pytest.mark.parametrize("occupied_name", ["sample.json", "SAMPLE.JSON", "sample.md"])
 def test_category_preview_detects_existing_companions(workspace, occupied_name):
     config, _ = workspace
@@ -464,6 +476,7 @@ def test_category_preview_rejects_a_linked_destination_folder(workspace):
         result = check_archive(config)
 
     assert any(finding.kind == FindingKind.UNSAFE_ENTRY for finding in result.findings)
+    assert any(finding.kind == FindingKind.CATEGORY_PREVIEW_UNAVAILABLE for finding in result.findings)
     assert all(finding.preview_relative_path is None for finding in result.findings)
 
 

@@ -203,7 +203,7 @@ class DocumentAnalysis(BaseModel):
     correspondent: str | None = None
     document_type: DocumentType = "Other"
     topic: str = ""
-    category: str = "Other"
+    category: str | None = None
     tags: list[str] = Field(default_factory=list)
 
     summary_short: str = ""
@@ -221,6 +221,11 @@ class DocumentAnalysis(BaseModel):
     suggested_filename: str = ""
     confidence: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
     document_integrity: DocumentIntegrity
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def omit_non_string_category(cls, value: Any) -> str | None:
+        return value if isinstance(value, str) else None
 
     @field_validator("document_type", mode="before")
     @classmethod
@@ -526,7 +531,7 @@ class SidecarDocument(BaseModel):
     document_date: str | None = None
     correspondent: str | None = None
     document_type: DocumentType = "Other"
-    category: str = "Other"
+    category: str | None = None
     topic: str = ""
     tags: list[str] = Field(default_factory=list)
 

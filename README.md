@@ -179,20 +179,33 @@ Current MVP warning: keep every lifecycle directory setting simple, relative, un
 | `afu scan` | Process PDFs from `_Inbox` |
 | `afu scan --dry-run` | Before inbox inspection, contact Ollama and discover models. Discovery failure or a declined pull stops. An accepted pull can fail with partial external state; its stream must report explicit success, after which the model is re-listed and must be verified. With any PDF and indexing enabled, the current MVP initializes/accesses SQLite; after successful analysis it writes unsafe model-named JSON (synthetic data only). |
 | `afu review` | List documents awaiting approval |
-| `afu approve <id>` | Archive an approved document, or stage it directly in `_Split` when split detection is recommended or a possible multi-document scan is flagged |
+| `afu approve <id>` | Archive a reviewed document in its configured category, or stage it directly in `_Split` when split detection is recommended or a possible multi-document scan is flagged |
 | `afu split <id> --before N [--before M ...]` | Preview and, after explicit confirmation, split one staged `_Split` PDF into `_Inbox` part PDFs |
 | `afu split-suggest <id>` | Read-only advisory suggestion of likely “split before page N” boundaries for one staged `_Split` PDF |
 | `afu split-completed` | List retained completed split sources in `_Imported` |
 | `afu split-reconcile-completed [--apply]` | Dry-run-first reconciliation of already-completed sidecar pairs still left in `_Split`. Unresolved findings produce exit status 1. |
 | `afu workbench` | Start the loopback-only browser workbench for previewing and explicitly confirming `_Split` operations |
-| `afu approve --all` | Apply precedence in `_Review`: possible multi-document or split-detection items stage to `_Split`; manual-review-only items stay in `_Review` and are reported as skipped; all others are archived |
+| `afu approve --all` | Stage split candidates in `_Split`, report and skip documents requiring manual review or blocked from archival, and archive eligible documents in their configured categories |
 | `afu reject <id>` | Move a document to `_Error` |
 | `afu reject --all` | Move all documents currently in `_Review` to `_Error` |
-| `afu archive-check [--show-paths]` | Inspect archived PDF/JSON pairs, sidecar compatibility, recorded paths, and file hashes |
+| `afu archive-check [--show-paths]` | Inspect archived PDF/JSON pairs, report inconsistencies, and preview unambiguous category destinations |
 | `afu status` | Show document counts per folder |
 | `afu reprocess <id>` | Re-analyze a Review document with the LLM. The current command returns no structured success/error receipt; inspect `_Review`, `_Error`, and logs. With dry-run enabled and usable OCR it can create/access SQLite state, and after successful analysis it writes unsafe model-named JSON. |
 
 ---
+
+### Choosing a category before approval
+
+The analysis and its repair retry use the exact names from
+`allowed_top_level_categories`. `Other` is available as a fallback when
+configured. A missing or disallowed selection appears as `Unclassified` in
+review and is stored as JSON `null`.
+
+To approve an unclassified document into the archive, set `category` in the
+matching review JSON sidecar to an exact name from the current configuration,
+then run approval again. Approval checks the active configuration and derives
+the top-level archive folder from that category. Configured categories must
+map to distinct folder names after sanitization.
 
 ### Checking an existing archive
 
@@ -207,6 +220,12 @@ show archive-relative paths on a private terminal. Entries with unreadable
 files, missing companions, incompatible sidecars, links, or mismatched records
 are findings. Sidecars above 1 MiB are reported separately. A copied or moved
 archive can report path mismatches until its recorded paths are migrated.
+For verified pairs, the check also reports missing or disallowed categories
+and PDFs filed outside their category's folder. Where the destination is
+unambiguous, `--show-paths` shows the proposed archive-relative path and keeps
+the current filename. `category_preview_collision` identifies an occupied or
+competing destination. `category_preview_unavailable` means the target could
+not be checked safely. The preview only reports findings and proposed paths.
 
 The command returns 0 for an archive with no findings, 1 for findings, and 2
 when configuration or the archive root prevents the check from starting.

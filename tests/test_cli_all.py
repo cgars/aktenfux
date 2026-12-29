@@ -518,6 +518,25 @@ class TestApproveAll:
         assert pdf.is_file() and sidecar.read_bytes() == original_sidecar
         assert not cfg.archive_path.exists()
 
+    def test_archive_approval_preserves_a_preexisting_sidecar(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        document_id = "archive000000001"
+        pdf = _write_sidecar(cfg.review_path, "letter.pdf", document_id, category="Taxes")
+        category = cfg.archive_path / "Taxes"
+        category.mkdir(parents=True)
+        existing_sidecar = category / "letter.json"
+        existing_sidecar.write_bytes(b'{"synthetic": "original sidecar"}')
+
+        with patch("aktenfux.cli._load_config", return_value=cfg):
+            result = runner.invoke(app, ["approve", document_id])
+
+        assert result.exit_code == 0, result.output
+        assert existing_sidecar.read_bytes() == b'{"synthetic": "original sidecar"}'
+        assert not pdf.exists() and not (category / pdf.name).exists()
+        archived_pdf = category / "letter_001.pdf"
+        assert archived_pdf.is_file()
+        assert read_sidecar(archived_pdf).current_path == str(archived_pdf)
+
     def test_empty_review_prints_message(self, tmp_path):
         cfg = _make_config(tmp_path)
         cfg.review_path.mkdir(parents=True, exist_ok=True)

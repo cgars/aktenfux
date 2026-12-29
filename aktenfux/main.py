@@ -6,6 +6,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+from aktenfux.archive_check import ArchiveCheckError, validate_archive_root
 from aktenfux.config import AktenfuxConfig
 from aktenfux.filenames import (
     category_scoped_archive_folder,
@@ -20,6 +21,7 @@ from aktenfux.pdf_text import extract_text, has_usable_text, is_ignored_file, tr
 from aktenfux.schema import SidecarDocument, SplitBoundarySuggestion, SplitPlan, SplitResult
 from aktenfux.storage import (
     assert_within_base,
+    markdown_path_for,
     move_file_with_sidecar,
     read_sidecar,
     sha256_file,
@@ -159,6 +161,10 @@ def _process_single(pdf: Path, config: AktenfuxConfig) -> None:
         _move_to_error(pdf, config, reason=f"LLM analysis failed: {exc}")
         return
 
+    if not analysis.category or analysis.category not in config.allowed_top_level_categories:
+        analysis.category = None
+        warnings.append("No allowed category was selected. Choose a category in _Review before archiving.")
+
     # --- Log description and warn if still empty after all fallbacks ---
     logger.debug(
         "Analysis for %s: description=%r category=%s confidence=%.0f%%",
@@ -178,7 +184,7 @@ def _process_single(pdf: Path, config: AktenfuxConfig) -> None:
             analysis.document_type,
             analysis.topic,
         )
-    if not analysis.suggested_folder:
+    if not analysis.suggested_folder and analysis.category is not None:
         analysis.suggested_folder = make_suggested_folder(
             analysis.category,
             analysis.correspondent,
@@ -276,8 +282,8 @@ def _move_to_error(pdf: Path, config: AktenfuxConfig, reason: str = "") -> None:
     logger.info("Moved %s to _Error: %s", pdf.name, reason)
 
 
-def _approval_target_dir(sidecar: SidecarDocument, config: AktenfuxConfig) -> Path:
-    """Return the destination directory for an approved document.
+def _approval_target_paths(sidecar: SidecarDocument, config: AktenfuxConfig) -> tuple[Path, Path]:
+    """Return the destination directory and PDF for an approved document.
 
     Documents with a positive split recommendation are staged directly in
     _Split so the split service and workbench can enforce their direct-child
@@ -289,37 +295,87 @@ def _approval_target_dir(sidecar: SidecarDocument, config: AktenfuxConfig) -> Pa
         integrity.recommended_action == "run_split_detection"
         or integrity.possible_multi_document_scan
     ):
-        return config.split_path
-    return _archive_target_dir_for_sidecar(sidecar, config)
+        return config.split_path, resolve_collision(config.split_path / sidecar.suggested_filename)
+    return _archive_target_paths_for_sidecar(sidecar, config)
 
 
-def _archive_target_dir_for_sidecar(sidecar: SidecarDocument, config: AktenfuxConfig) -> Path:
-    category = sidecar.category.strip()
-    if not category or category not in config.allowed_top_level_categories:
-        allowed = ", ".join(config.allowed_top_level_categories)
+def _archive_target_paths_for_sidecar(
+    sidecar: SidecarDocument, config: AktenfuxConfig,
+) -> tuple[Path, Path]:
+    category = sidecar.category
+    allowed_categories = config.allowed_top_level_categories
+    if not category or category not in allowed_categories:
+        allowed = ", ".join(allowed_categories)
+        reason = "is not allowed by current config.yaml" if category else "is missing"
         raise ApprovalValidationError(
-            "Cannot approve archive move: sidecar category "
-            f"'{sidecar.category}' is not allowed by current config.yaml "
+            f"Cannot approve archive move: sidecar category {reason} "
             f"(allowed_top_level_categories: {allowed}). "
             "Keep this document in _Review and either update the sidecar category "
             "to an allowed value or update config.yaml before approving again."
         )
 
-    category_root = config.archive_path / category_to_archive_folder(category)
-    target_dir = config.archive_path / category_scoped_archive_folder(
-        category,
-        sidecar.suggested_folder,
-    )
-    assert_within_base(target_dir, config.base_dir)
     try:
-        target_dir.resolve().relative_to(category_root.resolve())
+        archive_root = validate_archive_root(config, allow_missing=True)
+    except ArchiveCheckError as exc:
+        raise ApprovalValidationError(f"Cannot approve archive move: {exc}") from exc
+
+    try:
+        category_root = archive_root / category_to_archive_folder(
+            category, allowed_categories=allowed_categories,
+        )
+        target_dir = archive_root / category_scoped_archive_folder(
+            category, sidecar.suggested_folder, allowed_categories=allowed_categories,
+        )
     except ValueError as exc:
         raise ApprovalValidationError(
-            "Cannot approve archive move: derived destination is outside the approved "
-            f"category folder '{category_root.relative_to(config.base_dir)}'. "
-            "Review and correct suggested_folder metadata in _Review before approving."
+            f"Cannot approve archive move: {exc} Review the allowed_top_level_categories in config.yaml."
         ) from exc
-    return target_dir
+
+    filename = sidecar.suggested_filename
+    if (
+        any(character in filename for character in "/\\:\0")
+        or Path(filename).suffix != ".pdf"
+    ):
+        raise ApprovalValidationError(
+            "Cannot approve archive move: suggested_filename must be a single PDF filename. "
+            "Correct the sidecar in _Review before approving again."
+        )
+
+    proposed_pdf = target_dir / filename
+    _require_category_destination(proposed_pdf, category_root)
+    target_pdf = resolve_collision(proposed_pdf, is_occupied=_archive_candidate_occupied)
+    _require_category_destination(target_pdf, category_root)
+    _require_category_destination(sidecar_path_for(target_pdf), category_root)
+    _require_category_destination(markdown_path_for(target_pdf), category_root)
+    return target_dir, target_pdf
+
+
+def _archive_candidate_occupied(pdf: Path) -> bool:
+    for path in (pdf, sidecar_path_for(pdf), markdown_path_for(pdf)):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ApprovalValidationError(
+                "Cannot approve archive move: could not inspect the destination and companion files."
+            ) from exc
+        return True
+    return False
+
+
+def _require_category_destination(path: Path, category_root: Path) -> None:
+    try:
+        resolved_root = category_root.resolve()
+        resolved = path.resolve()
+        if resolved_root == category_root and resolved == path and resolved.is_relative_to(resolved_root):
+            return
+    except (OSError, RuntimeError, ValueError):
+        pass
+    raise ApprovalValidationError(
+        "Cannot approve archive move: derived destination is outside the approved category "
+        "folder or uses a filesystem alias. Check the archive and the sidecar in _Review."
+    )
 
 
 def approve_document(doc_id: str, config: AktenfuxConfig) -> None:
@@ -333,8 +389,7 @@ def approve_document(doc_id: str, config: AktenfuxConfig) -> None:
 
     pdf_path, sidecar = result
 
-    target_dir = _approval_target_dir(sidecar, config)
-    target_pdf = resolve_collision(target_dir / sidecar.suggested_filename)
+    target_dir, target_pdf = _approval_target_paths(sidecar, config)
     assert_within_base(target_pdf, config.base_dir)
 
     if config.dry_run:

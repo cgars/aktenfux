@@ -312,7 +312,7 @@ def approve(
         "--all",
         help=(
             "Bulk-approve reviewed documents: multi-document signals stage to _Split; "
-            "manual-review-only items are skipped and remain in _Review; the remainder is archived."
+            "manual-review-only items and documents blocked from archival remain in _Review."
         ),
     ),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
@@ -624,7 +624,7 @@ def archive_check(
         False, "--show-paths", help="Show archive-relative paths for individual findings.",
     ),
 ) -> None:
-    """Check archive PDF/JSON pairs and hashes without modifying the archive."""
+    """Check archive PDF/JSON pairs, hashes, and category placement."""
     from collections import Counter  # noqa: PLC0415
 
     import yaml  # noqa: PLC0415

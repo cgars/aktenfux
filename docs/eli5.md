@@ -65,7 +65,9 @@ configuration already exists there, Aktenfux leaves it unchanged and follows
 the cabinet root recorded in that file. This avoids silently splitting the
 configuration and its working folders across unrelated locations.
 
-A suggested category such as “Taxes/2025” describes meaning. It is not permission to choose a drawer address. In the target design, Aktenfux maps approved categories to paths and checks the resolved source and destination before reading or writing.
+Aktenfux uses the categories in your configuration to choose the first archive
+folder. If the model selects no usable category, the document appears as
+unclassified in review until you choose a category for archiving.
 
 The current MVP does not yet provide that complete guarantee: it may read an inbox PDF before containment is checked, and model-suggested filename or folder values can still influence destinations. These are release-gate gaps, not accepted behavior.
 
@@ -77,9 +79,9 @@ The named areas must also be genuinely different places. `_Review` must not be t
 
 The sidecar is Aktenfux's authoritative record of what it believes about a document. The searchable database is derived from sidecars. The target design can rebuild the catalogue without rereading every PDF with the model; the current `main` branch does not yet provide that rebuild command.
 
-`afu archive-check` counts documents whose index cards can still be read and
-whose recorded location and file hash agree with the archive. It reports
-missing or inconsistent cards so the owner can decide what to repair.
+`afu archive-check` checks whether the index cards can be read and agree with
+the archive. It also checks the configured category and reports where a verified
+document could go if the proposed location is free and unambiguous.
 
 Sidecars should be written atomically: prepare a complete replacement, flush it safely, and then swap it into place. A half-written card is worse than no new card.
 
