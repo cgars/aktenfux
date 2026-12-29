@@ -223,6 +223,10 @@ def _category_findings(
     return [ArchiveFinding(FindingKind.CATEGORY_FOLDER_MISMATCH, pdf_relative, destination)]
 
 
+def _preview_files(preview: Path) -> tuple[Path, Path, Path]:
+    return preview, sidecar_path_for(preview), preview.with_suffix(".md")
+
+
 def _preview_blocker(
     preview: Path,
     directory_names: dict[tuple[str, ...], dict[str, str | None]],
@@ -240,7 +244,7 @@ def _preview_blocker(
     siblings = directory_names.get(preview.parent.parts)
     if siblings is None:
         return FindingKind.CATEGORY_PREVIEW_UNAVAILABLE
-    if any(_name_key(preview.with_suffix(suffix).name) in siblings for suffix in (".pdf", ".json", ".md")):
+    if any(_name_key(path.name) in siblings for path in _preview_files(preview)):
         return FindingKind.CATEGORY_PREVIEW_COLLISION
     return None
 
@@ -249,18 +253,25 @@ def _check_preview_claims(
     findings: list[ArchiveFinding],
     directory_names: dict[tuple[str, ...], dict[str, str | None]],
 ) -> list[ArchiveFinding]:
-    claims = Counter(
-        _name_key(finding.preview_relative_path.as_posix())
-        for finding in findings
-        if finding.preview_relative_path is not None
-    )
+    file_claims: Counter[str] = Counter()
+    directory_claims: set[str] = set()
+    for finding in findings:
+        preview = finding.preview_relative_path
+        if preview is None:
+            continue
+        file_claims.update(_name_key(path.as_posix()) for path in _preview_files(preview))
+        directory_claims.update(_name_key(path.as_posix()) for path in preview.parents)
+    conflicting_paths = set(file_claims) & directory_claims
+    conflicting_paths.update(path for path, count in file_claims.items() if count > 1)
+
     checked: list[ArchiveFinding] = []
     for finding in findings:
         preview = finding.preview_relative_path
         if preview is None:
             checked.append(finding)
             continue
-        if claims[_name_key(preview.as_posix())] > 1:
+        claimed_paths = (*_preview_files(preview), *preview.parents)
+        if any(_name_key(path.as_posix()) in conflicting_paths for path in claimed_paths):
             blocker = FindingKind.CATEGORY_PREVIEW_COLLISION
         else:
             blocker = _preview_blocker(preview, directory_names)
