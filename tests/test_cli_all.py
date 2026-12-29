@@ -1,6 +1,7 @@
 """Tests for the --all flag on the approve and reject CLI commands."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -480,6 +481,42 @@ class TestApproveAll:
 
         assert (cfg.archive_path / "Other" / "Test-GmbH" / "other-valid.pdf").exists()
         assert not (review_dir / "other-valid.pdf").exists()
+
+    @pytest.mark.parametrize("bulk", [False, True], ids=["single", "bulk"])
+    def test_approval_keeps_legacy_sidecar_without_explicit_category_in_review(self, tmp_path, bulk):
+        cfg = _make_config(tmp_path)
+        cfg.allowed_top_level_categories = ["Taxes", "Other"]
+        document_id = "legacy0000000001"
+        pdf = _write_sidecar(cfg.review_path, "legacy.pdf", document_id)
+        sidecar = pdf.with_suffix(".json")
+        payload = json.loads(sidecar.read_text(encoding="utf-8"))
+        del payload["category"]
+        sidecar.write_text(json.dumps(payload), encoding="utf-8")
+        original_sidecar = sidecar.read_bytes()
+
+        with patch("aktenfux.cli._load_config", return_value=cfg):
+            result = runner.invoke(app, ["approve", "--all" if bulk else document_id])
+
+        assert result.exit_code == (0 if bulk else 1), result.output
+        assert "update the sidecar category" in result.output
+        assert pdf.is_file() and sidecar.read_bytes() == original_sidecar
+        assert not cfg.archive_path.exists()
+
+    def test_approval_revalidates_legacy_category_against_current_config(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        cfg.allowed_top_level_categories = ["Taxes", "Other"]
+        document_id = "legacy0000000002"
+        pdf = _write_sidecar(cfg.review_path, "legacy.pdf", document_id, category="Taxes ")
+        sidecar = pdf.with_suffix(".json")
+        original_sidecar = sidecar.read_bytes()
+
+        with patch("aktenfux.cli._load_config", return_value=cfg):
+            result = runner.invoke(app, ["approve", document_id])
+
+        assert result.exit_code == 1, result.output
+        assert "is not allowed" in result.output
+        assert pdf.is_file() and sidecar.read_bytes() == original_sidecar
+        assert not cfg.archive_path.exists()
 
     def test_empty_review_prints_message(self, tmp_path):
         cfg = _make_config(tmp_path)

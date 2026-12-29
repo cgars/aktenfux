@@ -357,8 +357,114 @@ def test_reports_preview_collision_for_wrong_category_folder(workspace):
     assert Counter(f.kind for f in result.findings)[FindingKind.CATEGORY_PREVIEW_COLLISION] == 1
     collision = next(f for f in result.findings if f.kind == FindingKind.CATEGORY_PREVIEW_COLLISION)
     assert collision.relative_path == Path("Invoices/needs-fix.pdf")
-    assert collision.preview_relative_path == Path("Taxes/Client-A/needs-fix.pdf")
+    assert all(f.preview_relative_path is None for f in result.findings)
     assert _snapshot(config.base_dir) == before
+
+
+@pytest.mark.parametrize(
+    ("sidecar_update", "finding_kind"),
+    [
+        ({"sha256": "0" * 64}, FindingKind.HASH_MISMATCH),
+        ({"status": "review"}, FindingKind.STATUS_MISMATCH),
+        ({"current_path": "prior-location.pdf"}, FindingKind.PATH_MISMATCH),
+    ],
+)
+def test_category_preview_requires_a_verified_pair(workspace, sidecar_update, finding_kind):
+    config, _ = workspace
+    _pair(
+        config.archive_path / "Invoices" / "sample.pdf",
+        category="Taxes",
+        suggested_folder="Invoices/Client",
+        **sidecar_update,
+    )
+
+    result = check_archive(config)
+
+    assert result.verified_pairs == 0
+    assert [finding.kind for finding in result.findings] == [finding_kind]
+    assert all(finding.preview_relative_path is None for finding in result.findings)
+
+
+def test_category_preview_preserves_the_archived_basename(workspace):
+    config, _ = workspace
+    _pair(
+        config.archive_path / "already-renamed.pdf",
+        category="Taxes",
+        suggested_folder="Invoices/Client",
+        suggested_filename="original-suggestion.pdf",
+    )
+
+    result = check_archive(config)
+
+    finding, = result.findings
+    assert finding.kind == FindingKind.CATEGORY_FOLDER_MISMATCH
+    assert finding.preview_relative_path == Path("Taxes/Client/already-renamed.pdf")
+
+
+@pytest.mark.parametrize("occupied_name", ["sample.json", "SAMPLE.JSON", "sample.md"])
+def test_category_preview_detects_existing_companions(workspace, occupied_name):
+    config, _ = workspace
+    _pair(
+        config.archive_path / "Invoices" / "sample.pdf",
+        category="Taxes",
+        suggested_folder="Invoices/Client",
+    )
+    target_folder = config.archive_path / "Taxes" / "Client"
+    target_folder.mkdir(parents=True)
+    (target_folder / occupied_name).write_bytes(b"synthetic companion")
+    before = _snapshot(config.base_dir)
+
+    result = check_archive(config)
+
+    assert any(finding.kind == FindingKind.CATEGORY_PREVIEW_COLLISION for finding in result.findings)
+    assert all(finding.preview_relative_path is None for finding in result.findings)
+    assert _snapshot(config.base_dir) == before
+
+
+def test_category_preview_detects_competing_targets(workspace):
+    config, _ = workspace
+    for wrong_folder in ("Invoices", "Other"):
+        _pair(
+            config.archive_path / wrong_folder / "sample.pdf",
+            category="Taxes",
+            suggested_folder=f"{wrong_folder}/Client",
+        )
+
+    result = check_archive(config)
+
+    assert {
+        finding.relative_path.as_posix()
+        for finding in result.findings
+        if finding.kind == FindingKind.CATEGORY_PREVIEW_COLLISION
+    } == {"Invoices/sample.pdf", "Other/sample.pdf"}
+    assert all(finding.preview_relative_path is None for finding in result.findings)
+
+
+def test_category_preview_rejects_a_linked_destination_folder(workspace):
+    config, _ = workspace
+    _pair(
+        config.archive_path / "Invoices" / "sample.pdf",
+        category="Taxes",
+        suggested_folder="Invoices/Client",
+    )
+    (config.base_dir / "outside").mkdir()
+    try:
+        (config.archive_path / "Taxes").symlink_to(
+            config.base_dir / "outside", target_is_directory=True
+        )
+    except OSError:
+        pytest.skip("Directory links are unavailable on this filesystem")
+    original_iterdir = Path.iterdir
+
+    def iterdir(path):
+        assert path != config.archive_path / "Taxes"
+        return original_iterdir(path)
+
+    with patch.object(Path, "iterdir", iterdir):
+        result = check_archive(config)
+
+    assert any(finding.kind == FindingKind.UNSAFE_ENTRY for finding in result.findings)
+    assert all(finding.preview_relative_path is None for finding in result.findings)
 
 
 def test_cli_show_paths_includes_preview_destination(workspace):

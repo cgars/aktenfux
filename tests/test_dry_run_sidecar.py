@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from aktenfux.config import AktenfuxConfig
-from aktenfux.main import _process_single
+from aktenfux.main import ApprovalValidationError, _process_single, approve_document
 from aktenfux.schema import DocumentAnalysis, SidecarDocument
 from aktenfux.storage import sidecar_path_for
 
@@ -117,7 +117,7 @@ class TestDryRunSidecar:
 
     @patch("aktenfux.main.analyze_document")
     @patch("aktenfux.main.extract_text", return_value="Some invoice text " * 50)
-    def test_processing_keeps_non_allowed_category_in_sidecar(
+    def test_processing_marks_non_allowed_category_as_unclassified(
         self, mock_extract, mock_analyze, tmp_path
     ):
         analysis = _fake_analysis()
@@ -129,8 +129,65 @@ class TestDryRunSidecar:
 
         _process_single(pdf, config)
 
-        archived_pdf = config.review_path / analysis.suggested_filename
+        reviewed_pdf = config.review_path / analysis.suggested_filename
         sidecar = SidecarDocument.model_validate_json(
-            sidecar_path_for(archived_pdf).read_text(encoding="utf-8")
+            sidecar_path_for(reviewed_pdf).read_text(encoding="utf-8")
         )
-        assert sidecar.category == "Invoices"
+        assert sidecar.category is None
+
+
+@pytest.mark.parametrize(
+    ("category_fields", "allowlist", "expected"),
+    [
+        ({"category": None}, ["Taxes"], None),
+        ({}, ["Taxes", "Other"], None),
+        ({"category": "Invoices"}, ["Taxes", "Other"], None),
+        ({"category": "taxes"}, ["Taxes"], None),
+        ({"category": "Other"}, ["Taxes"], None),
+        ({"category": "Other"}, ["Taxes", "Other"], "Other"),
+    ],
+    ids=["null", "missing", "unknown", "wrong-case", "other-not-allowed", "explicit-other"],
+)
+def test_scan_preserves_reviewable_metadata_and_requires_an_allowed_category(
+    tmp_path, monkeypatch, category_fields, allowlist, expected
+):
+    config = _make_config(tmp_path, dry_run=False)
+    config.allowed_top_level_categories = allowlist
+    config.inbox_path.mkdir()
+    pdf = config.inbox_path / "source.pdf"
+    pdf_bytes = b"%PDF-1.4 synthetic document"
+    pdf.write_bytes(pdf_bytes)
+    analysis = _fake_analysis().model_dump(exclude={"category"})
+    analysis.update(category_fields)
+    analysis["suggested_folder"] = ""
+    expected_response = json.dumps(analysis)
+    monkeypatch.setattr("aktenfux.main.extract_text", lambda _: "Synthetic invoice text " * 10)
+    with patch(
+        "aktenfux.llm._call_ollama",
+        side_effect=["A synthetic invoice.", expected_response, expected_response],
+    ):
+        _process_single(pdf, config)
+
+    reviewed_pdf = config.review_path / analysis["suggested_filename"]
+    assert reviewed_pdf.is_file(), "The scan should leave the document in review."
+    reviewed_sidecar = sidecar_path_for(reviewed_pdf)
+    original_sidecar = reviewed_sidecar.read_bytes()
+    sidecar = SidecarDocument.model_validate_json(original_sidecar)
+    assert reviewed_pdf.read_bytes() == pdf_bytes
+    assert not pdf.exists()
+    assert sidecar.status == "review"
+    assert sidecar.summary_short == analysis["summary_short"]
+    assert sidecar.correspondent == analysis["correspondent"]
+    assert sidecar.category == expected
+
+    if expected is None:
+        assert any("category" in warning.lower() for warning in sidecar.warnings)
+        with pytest.raises(ApprovalValidationError, match="update the sidecar category"):
+            approve_document(sidecar.id, config)
+        assert reviewed_sidecar.read_bytes() == original_sidecar
+        assert reviewed_pdf.read_bytes() == pdf_bytes
+        assert not config.archive_path.exists()
+    else:
+        approve_document(sidecar.id, config)
+        archived_pdf, = (config.archive_path / "Other").rglob("*.pdf")
+        assert archived_pdf.read_bytes() == pdf_bytes
