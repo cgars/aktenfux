@@ -252,7 +252,10 @@ preview. Collisions and unverifiable items are reported with exit status 1.
 Exit status 2 means the check could not start.
 
 After an interruption, repeat the preview and apply. The transition journal
-under `_Split/.archive-routing-transition` tracks which pair is being moved.
+under `_Split/.archive-routing-transition` records the confirmed file identities.
+A replacement with identical contents still counts as a change. The command
+reports journal entries from earlier development builds that lack these identities
+for manual recovery.
 Leave incomplete operation files in place so the command can verify and resume
 them. The Split filesystem must support hard links for exclusive publication.
 If publication is unavailable, the originals remain in the archive. An existing

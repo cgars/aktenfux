@@ -5,6 +5,7 @@ import hashlib
 import json
 import subprocess
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -46,6 +47,9 @@ def archived_pair(tmp_path):
     candidate = routing.RouteCandidate(
         relative, metadata["id"], digest, hashlib.sha256(sidecar.read_bytes()).hexdigest(),
         hashlib.sha256(markdown.read_bytes()).hexdigest(),
+        pdf_seal=routing.SourceSeal.from_stat(pdf.lstat()),
+        sidecar_seal=routing.SourceSeal.from_stat(sidecar.lstat()),
+        markdown_seal=routing.SourceSeal.from_stat(markdown.lstat()),
     )
     return config, candidate, pdf, metadata
 
@@ -249,13 +253,17 @@ def test_invalid_journal_is_explicit_and_never_resumed(archived_pair, monkeypatc
 def test_other_process_cannot_also_acquire_the_writer_lock(archived_pair):
     config, candidate, source, metadata = archived_pair
     script = """
+import json
 import sys
 from pathlib import Path
-from aktenfux.archive_routing_move import RouteCandidate, RoutingMoveError, move_candidate
+from aktenfux.archive_routing_move import RouteCandidate, RoutingMoveError, SourceSeal, move_candidate
 from aktenfux.config import AktenfuxConfig
 
 config = AktenfuxConfig({"base_dir": sys.argv[1]})
-candidate = RouteCandidate(Path(sys.argv[2]), *sys.argv[3:])
+pdf, sidecar, markdown = (SourceSeal(**json.loads(value)) for value in sys.argv[7:])
+candidate = RouteCandidate(
+    Path(sys.argv[2]), *sys.argv[3:7], pdf_seal=pdf, sidecar_seal=sidecar, markdown_seal=markdown,
+)
 try:
     move_candidate(candidate, config)
 except RoutingMoveError as exc:
@@ -271,6 +279,8 @@ else:
                 sys.executable, "-c", script, str(config.base_dir),
                 str(candidate.archive_relative_path), candidate.document_id, candidate.pdf_sha256,
                 candidate.sidecar_sha256, candidate.markdown_sha256,
+                json.dumps(asdict(candidate.pdf_seal)), json.dumps(asdict(candidate.sidecar_seal)),
+                json.dumps(asdict(candidate.markdown_seal)),
             ],
             capture_output=True, text=True, timeout=15, check=False,
         )
@@ -282,3 +292,117 @@ else:
 
     routing.move_candidate(candidate, config)
     assert_completed(config, source, metadata)
+
+
+def replace_with_identical_bytes(path):
+    replacement = path.with_suffix(".replacement")
+    replacement.write_bytes(path.read_bytes())
+    replacement.replace(path)
+    return routing.SourceSeal.from_stat(path.lstat())
+
+
+@pytest.mark.parametrize("suffix", [".pdf", ".json", ".md"])
+def test_identical_replacement_after_locked_preflight_is_preserved(archived_pair, monkeypatch, suffix):
+    config, candidate, source, _ = archived_pair
+    original_start = routing._start
+    victim = source.with_suffix(suffix)
+    replacement_seal = None
+
+    def replace_after_start(move):
+        nonlocal replacement_seal
+        original_start(move)
+        replacement_seal = replace_with_identical_bytes(victim)
+
+    monkeypatch.setattr(routing, "_start", replace_after_start)
+    with pytest.raises(routing.RoutingMoveError, match="identity changed"):
+        routing.move_candidate(candidate, config)
+    assert routing.SourceSeal.from_stat(victim.lstat()) == replacement_seal
+    assert not (config.split_path / source.name).exists()
+    assert routing.list_pending_candidates(config) == (candidate,)
+
+
+def test_resume_rejects_identical_source_replacement(archived_pair, monkeypatch):
+    config, candidate, source, _ = archived_pair
+    with monkeypatch.context() as patch:
+        def stop(*args):
+            raise SimulatedInterruption
+
+        patch.setattr(routing, "_stage", stop)
+        with pytest.raises(SimulatedInterruption):
+            routing.move_candidate(candidate, config)
+
+    replacement = replace_with_identical_bytes(source)
+    pending, = routing.list_pending_candidates(config)
+    assert pending == candidate
+    with pytest.raises(routing.RoutingMoveError, match="identity changed"):
+        routing.move_candidate(pending, config)
+    assert routing.SourceSeal.from_stat(source.lstat()) == replacement
+
+
+def test_identical_replacement_after_cleanup_read_is_preserved(archived_pair, monkeypatch):
+    config, candidate, source, _ = archived_pair
+    original_verify = routing._verify_source
+    original_cleanup = routing._clean_sources
+    replacement = None
+
+    def clean_with_replacement(move, active_config):
+        with monkeypatch.context() as patch:
+            patch.setattr(routing, "_verify_source", replace_after_verify)
+            original_cleanup(move, active_config)
+
+    def replace_after_verify(move, artifact):
+        nonlocal replacement
+        metadata = original_verify(move, artifact)
+        if move.journal.phase == "cleaning" and artifact.source == source and replacement is None:
+            replacement = replace_with_identical_bytes(source)
+        return metadata
+
+    monkeypatch.setattr(routing, "_clean_sources", clean_with_replacement)
+    with pytest.raises(routing.RoutingMoveError, match="source changed before cleanup|identity changed"):
+        routing.move_candidate(candidate, config)
+    assert routing.SourceSeal.from_stat(source.lstat()) == replacement
+    assert routing.list_pending_candidates(config) == (candidate,)
+
+
+def test_missing_source_after_publication_stays_in_publishing_recovery(archived_pair, monkeypatch):
+    config, candidate, source, _ = archived_pair
+    verify_destinations = routing._verify_destinations
+    relocated = source.with_suffix(".hold")
+
+    def relocate_after_published(move, *, required):
+        verify_destinations(move, required=required)
+        if required and move.journal.phase == "publishing":
+            source.rename(relocated)
+
+    monkeypatch.setattr(routing, "_verify_destinations", relocate_after_published)
+    with pytest.raises(routing.RoutingMoveError, match="source artifact disappeared"):
+        routing.move_candidate(candidate, config)
+
+    journal, = config.split_path.rglob("transition-state.json")
+    assert json.loads(journal.read_text(encoding="utf-8"))["phase"] == "publishing"
+    assert source.with_suffix(".json").exists()
+    assert source.with_suffix(".md").exists()
+    assert relocated.exists()
+    assert list_split_documents(config) == []
+
+
+def test_legacy_journal_cannot_authorize_source_cleanup(archived_pair, monkeypatch):
+    config, candidate, source, _ = archived_pair
+    with monkeypatch.context() as patch:
+        def stop(*args):
+            raise SimulatedInterruption
+
+        patch.setattr(routing, "_stage", stop)
+        with pytest.raises(SimulatedInterruption):
+            routing.move_candidate(candidate, config)
+    journal, = config.split_path.rglob("transition-state.json")
+    contents = json.loads(journal.read_text(encoding="utf-8"))
+    contents["version"] = 1
+    for name in ("pdf_seal", "sidecar_seal", "markdown_seal"):
+        del contents["candidate"][name]
+    journal.write_text(json.dumps(contents), encoding="utf-8")
+    with pytest.raises(routing.RoutingMoveError, match="version 1 has no source identity seals"):
+        routing.list_pending_candidates(config)
+    with pytest.raises(routing.RoutingMoveError, match="version 1 has no source identity seals"):
+        routing.move_candidate(candidate, config)
+    assert source.exists()

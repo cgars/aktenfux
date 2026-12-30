@@ -20,6 +20,7 @@ from aktenfux.archive_check import (
 from aktenfux.archive_routing_move import (
     RouteCandidate,
     RoutingMoveError,
+    SourceSeal,
     list_pending_candidates,
     move_candidate,
     validate_candidate,
@@ -44,7 +45,6 @@ class RoutingEntry:
     reason: str
     document_id: str | None = None
     candidate: RouteCandidate | None = None
-    source_seals: tuple[tuple[int, ...], ...] = ()
     pending: bool = False
 
 
@@ -64,13 +64,6 @@ class ArchiveRoutingResult:
     failures: tuple[RoutingEntry, ...]
 
 
-def _file_seal(snapshot: os.stat_result) -> tuple[int, ...]:
-    return (
-        snapshot.st_dev, snapshot.st_ino, snapshot.st_size,
-        snapshot.st_mtime_ns, snapshot.st_ctime_ns,
-    )
-
-
 def _inspect_routing_pair(root: Path, pdf: Path, sidecar: Path) -> RoutingEntry | list[ArchiveFinding]:
     verified, findings = read_verified_archive_pair(root, pdf, sidecar)
     if verified is None:
@@ -83,8 +76,8 @@ def _inspect_routing_pair(root: Path, pdf: Path, sidecar: Path) -> RoutingEntry 
     if decision == RoutingDecision.ARCHIVE_ELIGIBLE:
         return RoutingEntry(relative, RoutingOutcome.UNCHANGED, "no split evidence", document.id)
 
-    seals = [_file_seal(verified.pdf_snapshot), _file_seal(verified.sidecar_snapshot)]
     markdown_digest = None
+    markdown_seal = None
     markdown = markdown_path_for(pdf)
     try:
         markdown.lstat()
@@ -96,7 +89,7 @@ def _inspect_routing_pair(root: Path, pdf: Path, sidecar: Path) -> RoutingEntry 
         try:
             with _open_archive_file(root, markdown) as stream:
                 markdown_digest = sha256_stream(stream)
-                seals.append(_file_seal(os.fstat(stream.fileno())))
+                markdown_seal = SourceSeal.from_stat(os.fstat(stream.fileno()))
         except OSError:
             return RoutingEntry(relative, RoutingOutcome.INVALID, "Markdown is unsafe or unreadable", document.id)
     candidate = RouteCandidate(
@@ -105,10 +98,13 @@ def _inspect_routing_pair(root: Path, pdf: Path, sidecar: Path) -> RoutingEntry 
         pdf_sha256=document.sha256.lower(),
         sidecar_sha256=verified.sidecar_sha256,
         markdown_sha256=markdown_digest,
+        pdf_seal=SourceSeal.from_stat(verified.pdf_snapshot),
+        sidecar_seal=SourceSeal.from_stat(verified.sidecar_snapshot),
+        markdown_seal=markdown_seal,
     )
     return RoutingEntry(
         relative, RoutingOutcome.DEFINITIVE, "sidecar requires splitting",
-        document.id, candidate, tuple(seals),
+        document.id, candidate,
     )
 
 

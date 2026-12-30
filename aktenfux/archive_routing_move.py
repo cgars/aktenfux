@@ -9,7 +9,7 @@ import sqlite3
 import stat
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path, PureWindowsPath
 from typing import BinaryIO
 
@@ -47,12 +47,31 @@ class RoutingMoveError(ValueError):
 
 
 @dataclass(frozen=True)
+class SourceSeal:
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+    @classmethod
+    def from_stat(cls, metadata: os.stat_result) -> SourceSeal:
+        return cls(
+            metadata.st_dev, metadata.st_ino, metadata.st_size,
+            metadata.st_mtime_ns, metadata.st_ctime_ns,
+        )
+
+
+@dataclass(frozen=True)
 class RouteCandidate:
     archive_relative_path: Path
     document_id: str
     pdf_sha256: str
     sidecar_sha256: str
     markdown_sha256: str | None = None
+    pdf_seal: SourceSeal = field(kw_only=True)
+    sidecar_seal: SourceSeal = field(kw_only=True)
+    markdown_seal: SourceSeal | None = field(default=None, kw_only=True)
 
     @property
     def destination_name(self) -> str:
@@ -67,6 +86,7 @@ class _Artifact:
     stage: Path
     source_hash: str | None
     destination_hash: str | None
+    source_seal: SourceSeal | None
 
 
 @dataclass(frozen=True)
@@ -87,6 +107,14 @@ class _Move:
     index_path: Path | None
 
 
+def _valid_seal(seal: SourceSeal) -> bool:
+    return (
+        isinstance(seal, SourceSeal)
+        and all(type(value) is int for value in asdict(seal).values())
+        and min(seal.device, seal.inode, seal.size) >= 0
+    )
+
+
 def _validate_candidate_input(candidate: RouteCandidate) -> None:
     relative = candidate.archive_relative_path
     if (
@@ -101,18 +129,25 @@ def _validate_candidate_input(candidate: RouteCandidate) -> None:
         or not _DOCUMENT_ID.fullmatch(candidate.document_id)
         or not _HASH.fullmatch(candidate.pdf_sha256)
         or not _HASH.fullmatch(candidate.sidecar_sha256)
+        or not _valid_seal(candidate.pdf_seal)
+        or not _valid_seal(candidate.sidecar_seal)
+        or (candidate.markdown_sha256 is None) != (candidate.markdown_seal is None)
+        or (candidate.markdown_seal is not None and not _valid_seal(candidate.markdown_seal))
         or (candidate.markdown_sha256 is not None and not _HASH.fullmatch(candidate.markdown_sha256))
     ):
         raise RoutingMoveError("Archive routing candidate has an invalid path or identity.")
 
 
-def _candidate_payload(candidate: RouteCandidate) -> dict[str, str | None]:
+def _candidate_payload(candidate: RouteCandidate) -> dict[str, object]:
     return {
         "archive_relative_path": candidate.archive_relative_path.as_posix(),
         "document_id": candidate.document_id,
         "pdf_sha256": candidate.pdf_sha256,
         "sidecar_sha256": candidate.sidecar_sha256,
         "markdown_sha256": candidate.markdown_sha256,
+        "pdf_seal": asdict(candidate.pdf_seal),
+        "sidecar_seal": asdict(candidate.sidecar_seal),
+        "markdown_seal": asdict(candidate.markdown_seal) if candidate.markdown_seal is not None else None,
     }
 
 
@@ -259,10 +294,17 @@ def _read_journal(split: Path, operation: Path) -> _Journal | None:
     try:
         with _open_operation_file(split, path) as stream:
             value = json.loads(_read_bounded(stream, _JOURNAL_LIMIT), object_pairs_hook=_unique_json_fields)
+        if type(value["version"]) is int and value["version"] == 1:
+            raise RoutingMoveError("Archive routing journal version 1 has no source identity seals.")
         paths = value["candidate"]
         candidate = RouteCandidate(
             Path(paths["archive_relative_path"]), paths["document_id"], paths["pdf_sha256"],
             paths["sidecar_sha256"], paths["markdown_sha256"],
+            pdf_seal=SourceSeal(**paths["pdf_seal"]),
+            sidecar_seal=SourceSeal(**paths["sidecar_seal"]),
+            markdown_seal=(
+                SourceSeal(**paths["markdown_seal"]) if paths["markdown_seal"] is not None else None
+            ),
         )
         _validate_candidate_input(candidate)
         journal = _Journal(candidate, value["sidecar_destination_hash"], value["phase"])
@@ -275,13 +317,15 @@ def _read_journal(split: Path, operation: Path) -> _Journal | None:
         ):
             raise RoutingMoveError("Archive routing journal is invalid.")
         return journal
+    except RoutingMoveError:
+        raise
     except (OSError, UnicodeError, KeyError, TypeError, RecursionError, ValueError) as exc:
         raise RoutingMoveError("Archive routing journal is invalid or unsafe.") from exc
 
 
 def _journal_payload(journal: _Journal) -> dict[str, object]:
     return {
-        "version": 1,
+        "version": 2,
         "candidate": _candidate_payload(journal.candidate),
         "sidecar_destination_hash": journal.sidecar_destination_hash,
         "phase": journal.phase,
@@ -342,10 +386,26 @@ def _read_sidecar(payload: bytes, path: Path, candidate: RouteCandidate) -> Side
     return document
 
 
+def _check_source_seal(metadata: os.stat_result, seal: SourceSeal | None) -> None:
+    if not _regular(metadata) or SourceSeal.from_stat(metadata) != seal:
+        raise RoutingMoveError("Archive routing source identity changed.")
+
+
+@contextmanager
+def _open_sealed_source(
+    root: Path, path: Path, seal: SourceSeal | None,
+) -> Iterator[BinaryIO]:
+    with _open_archive_file(root, path) as stream:
+        _check_source_seal(os.fstat(stream.fileno()), seal)
+        yield stream
+    _check_directory(root, path.parent)
+    _check_source_seal(path.lstat(), seal)
+
+
 def _destination_sidecar(
     archive: Path, source: Path, destination: Path, candidate: RouteCandidate,
 ) -> bytes:
-    with _open_archive_file(archive, source.with_suffix(".json")) as stream:
+    with _open_sealed_source(archive, source.with_suffix(".json"), candidate.sidecar_seal) as stream:
         payload = _read_bounded(stream, _MAX_SIDECAR_BYTES)
     if hashlib.sha256(payload).hexdigest() != candidate.sidecar_sha256:
         raise RoutingMoveError("Source sidecar hash changed.")
@@ -358,7 +418,7 @@ def _destination_sidecar(
     return updated
 
 
-def _verify_source(move: _Move, artifact: _Artifact) -> os.stat_result | None:
+def _source_metadata(move: _Move, artifact: _Artifact) -> os.stat_result | None:
     _check_directory(move.archive, artifact.source.parent)
     initial = _metadata(artifact.source)
     if initial is None:
@@ -367,7 +427,15 @@ def _verify_source(move: _Move, artifact: _Artifact) -> os.stat_result | None:
         return None
     if artifact.source_hash is None or move.journal.phase == "finalizing":
         raise RoutingMoveError("Unexpected archive routing source artifact.")
-    with _open_archive_file(move.archive, artifact.source) as stream:
+    _check_source_seal(initial, artifact.source_seal)
+    return initial
+
+
+def _verify_source(move: _Move, artifact: _Artifact) -> os.stat_result | None:
+    initial = _source_metadata(move, artifact)
+    if initial is None:
+        return None
+    with _open_sealed_source(move.archive, artifact.source, artifact.source_seal) as stream:
         digest = sha256_stream(stream)
         if digest != artifact.source_hash or not _same_snapshot(initial, os.fstat(stream.fileno())):
             raise RoutingMoveError("Archive routing source hash or identity changed.")
@@ -478,9 +546,9 @@ def _preflight(
             raise RoutingMoveError("Archive routing journal disagrees with the source sidecar.")
     assert journal is not None
     artifact_hashes = {
-        ".pdf": (candidate.pdf_sha256, candidate.pdf_sha256),
-        ".md": (candidate.markdown_sha256, candidate.markdown_sha256),
-        ".json": (candidate.sidecar_sha256, journal.sidecar_destination_hash),
+        ".pdf": (candidate.pdf_sha256, candidate.pdf_sha256, candidate.pdf_seal),
+        ".md": (candidate.markdown_sha256, candidate.markdown_sha256, candidate.markdown_seal),
+        ".json": (candidate.sidecar_sha256, journal.sidecar_destination_hash, candidate.sidecar_seal),
     }
     artifacts = tuple(
         _Artifact(
@@ -581,13 +649,14 @@ def _start(move: _Move) -> None:
 
 def _stage(move: _Move, artifact: _Artifact) -> None:
     _check_directory(move.split, move.operation)
+    _source_metadata(move, artifact)
     if artifact.destination_hash is None or _metadata(artifact.stage) is not None:
         return
     if artifact.suffix == ".json":
         assert move.sidecar_bytes is not None
         _write_bytes_exclusive(artifact.stage, move.sidecar_bytes)
     else:
-        with _open_archive_file(move.archive, artifact.source) as stream:
+        with _open_sealed_source(move.archive, artifact.source, artifact.source_seal) as stream:
             _write_bytes_exclusive(artifact.stage, stream)
     _sync_directory(move.operation)
     _verify_output(move, artifact, required=False)
@@ -614,8 +683,8 @@ def _clean_sources(move: _Move, config: AktenfuxConfig) -> None:
         _verify_destinations(move, required=True)
         initial = _verify_source(move, artifact)
         if initial is not None:
-            _check_directory(move.archive, artifact.source.parent)
-            if not _same_snapshot(initial, artifact.source.lstat()):
+            current = _source_metadata(move, artifact)
+            if current is None or not _same_snapshot(initial, current):
                 raise RoutingMoveError("Archive routing source changed before cleanup.")
             artifact.source.unlink()
             _sync_directory(artifact.source.parent)
@@ -662,9 +731,13 @@ def move_candidate(candidate: RouteCandidate, config: AktenfuxConfig) -> None:
                 for artifact in move.artifacts:
                     _verify_source(move, artifact)
                 for artifact in move.artifacts:
+                    for original in move.artifacts:
+                        _source_metadata(move, original)
                     _publish(move, artifact)
                 _verify_destinations(move, required=True)
                 _sync_directory(move.split)
+                for artifact in move.artifacts:
+                    _source_metadata(move, artifact)
                 _persist_phase(move, "cleaning")
                 move, _ = _preflight(candidate, config, validate_index=True)
             if move.journal.phase == "cleaning":
