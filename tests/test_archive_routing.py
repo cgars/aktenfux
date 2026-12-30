@@ -319,3 +319,27 @@ def test_existing_split_document_id_under_different_name_is_refused(workspace):
     assert result.exit_code == 1, result.output
     assert "duplicate-id" in result.output
     assert snapshot(config.base_dir) == before
+
+
+def test_replacement_after_plan_comparison_before_move_is_refused(workspace):
+    config, config_path = workspace
+    pdf = config.archive_path / "multi.pdf"
+    pair(pdf, "multi-id", evidence(True))
+    import aktenfux.archive_routing as routing
+
+    move_candidate = routing.move_candidate
+    replaced = []
+
+    def replace_before_preflight(candidate, cfg):
+        replacement = pdf.with_suffix(".replacement")
+        replacement.write_bytes(pdf.read_bytes())
+        replacement.replace(pdf)
+        replaced.append(True)
+        return move_candidate(candidate, cfg)
+
+    with patch.object(routing, "move_candidate", side_effect=replace_before_preflight):
+        result = run(config_path, "--apply", "--yes")
+    assert replaced
+    assert result.exit_code == 1, result.output
+    assert pdf.exists() and pdf.with_suffix(".json").exists()
+    assert not (config.split_path / pdf.name).exists()
