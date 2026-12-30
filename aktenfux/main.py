@@ -18,6 +18,7 @@ from aktenfux.filenames import (
 from aktenfux.llm import analyze_document
 from aktenfux.pdf_metadata import write_pdf_metadata
 from aktenfux.pdf_text import extract_text, has_usable_text, is_ignored_file, truncate_text
+from aktenfux.routing_policy import RoutingDecision, assess_routing
 from aktenfux.schema import SidecarDocument, SplitBoundarySuggestion, SplitPlan, SplitResult
 from aktenfux.storage import (
     assert_within_base,
@@ -290,11 +291,7 @@ def _approval_target_paths(sidecar: SidecarDocument, config: AktenfuxConfig) -> 
     boundary. The untrusted suggested archive folder remains recorded in the
     authoritative sidecar as metadata rather than controlling this move.
     """
-    integrity = sidecar.document_integrity
-    if (
-        integrity.recommended_action == "run_split_detection"
-        or integrity.possible_multi_document_scan
-    ):
+    if assess_routing(sidecar.document_integrity) == RoutingDecision.SPLIT_REQUIRED:
         return config.split_path, resolve_collision(config.split_path / sidecar.suggested_filename)
     return _archive_target_paths_for_sidecar(sidecar, config)
 

@@ -322,6 +322,7 @@ def approve(
     cfg = _load_config(config_path, dry_run)
 
     from aktenfux.main import ApprovalValidationError, approve_document  # noqa: PLC0415
+    from aktenfux.routing_policy import RoutingDecision, assess_routing  # noqa: PLC0415
 
     if all_docs and doc_id is not None:
         err_console.print("[red]Error:[/red] Use either a document ID or --all, not both.")
@@ -334,8 +335,7 @@ def approve(
             "green",
             cfg,
             should_skip=lambda sidecar: (
-                sidecar.document_integrity.recommended_action == "manual_review"
-                and not sidecar.document_integrity.possible_multi_document_scan
+                assess_routing(sidecar.document_integrity) == RoutingDecision.MANUAL_REVIEW_REQUIRED
             ),
             skip_message="Skipped (manual review required)",
             skipped_exceptions=(ApprovalValidationError,),
@@ -615,6 +615,88 @@ def workbench(
 
     console.print(f"[green]Starting split workbench at http://{bind_host}:{port}[/green]")
     uvicorn.run(app_instance, host=bind_host, port=port, log_level="warning")
+
+
+@app.command()
+def reconcile_archive_routing(
+    config_path: Optional[Path] = typer.Option(None, "--config", "-c"),
+    apply: bool = typer.Option(False, "--apply", help="Move candidates after a preview and confirmation."),
+    yes: bool = typer.Option(False, "--yes", help="Confirm the plan automatically with --apply."),
+) -> None:
+    """Preview or recover previously archived documents whose sidecars require splitting."""
+    import json  # noqa: PLC0415
+    from collections import Counter  # noqa: PLC0415
+
+    import yaml  # noqa: PLC0415
+
+    from aktenfux.archive_check import ArchiveCheckError  # noqa: PLC0415
+    from aktenfux.archive_routing import (  # noqa: PLC0415
+        RoutingOutcome,
+        apply_archive_routing,
+        plan_archive_routing,
+    )
+    from aktenfux.archive_routing_move import RoutingMoveError  # noqa: PLC0415
+    from aktenfux.config import load_config  # noqa: PLC0415
+
+    if yes and not apply:
+        err_console.print("--yes requires --apply.")
+        raise typer.Exit(2)
+    try:
+        config = load_config(config_path)
+    except (OSError, ValueError, TypeError, RuntimeError, yaml.YAMLError) as exc:
+        err_console.print("Archive routing could not read a valid configuration.")
+        raise typer.Exit(2) from exc
+    try:
+        plan = plan_archive_routing(config)
+    except (ArchiveCheckError, RoutingMoveError) as exc:
+        _print_untrusted_line("Archive routing could not start: ", exc)
+        raise typer.Exit(2) from exc
+
+    counts = Counter(entry.outcome for entry in plan.entries)
+    console.print(f"Scanned: {plan.scanned}")
+    console.print(f"Definitive: {counts[RoutingOutcome.DEFINITIVE]}")
+    console.print(f"Ambiguous: {counts[RoutingOutcome.AMBIGUOUS]}")
+    console.print(f"Unchanged: {counts[RoutingOutcome.UNCHANGED]}")
+    console.print(f"Invalid/errors: {counts[RoutingOutcome.INVALID]}")
+    for entry in plan.entries:
+        identifier = "" if entry.document_id is None else json.dumps(
+            _safe_terminal_text(entry.document_id)[:64], ensure_ascii=True,
+        )
+        source_text = entry.relative_path.as_posix()
+        if entry.outcome != RoutingOutcome.DEFINITIVE and len(source_text) > 500:
+            source_text = source_text[:500] + "…"
+        source = json.dumps(source_text, ensure_ascii=True)
+        target = ""
+        if entry.candidate is not None:
+            destination = (Path(config.split_dir) / entry.relative_path.name).as_posix()
+            target = " -> " + json.dumps(destination, ensure_ascii=True)
+        reason = _safe_terminal_text(entry.reason)[:200]
+        console.print(
+            f"{entry.outcome.value}: {identifier} {source}{target} ({reason})",
+            markup=False, highlight=False, soft_wrap=True,
+        )
+
+    moved = failed = 0
+    if apply and plan.candidates:
+        if not yes and not typer.confirm(f"Move or resume {len(plan.candidates)} document(s) as shown?"):
+            console.print("Cancelled.")
+            return
+        try:
+            result = apply_archive_routing(plan, config)
+        except (ArchiveCheckError, RoutingMoveError) as exc:
+            _print_untrusted_line("Apply stopped: ", exc)
+            raise typer.Exit(1) from exc
+        for entry in result.moved:
+            _print_untrusted_line("Moved: ", f"{entry.document_id} {entry.relative_path.name}")
+        for entry in result.failures:
+            _print_untrusted_line("Move failed: ", f"{entry.document_id} {entry.reason}")
+        moved = len(result.moved)
+        failed = len(result.failures)
+    if apply:
+        console.print(f"Moved: {moved}")
+        console.print(f"Apply failures: {failed}")
+    if failed or counts[RoutingOutcome.INVALID]:
+        raise typer.Exit(1)
 
 
 @app.command()

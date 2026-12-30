@@ -83,6 +83,12 @@ The sidecar is Aktenfux's authoritative record of what it believes about a docum
 the archive. It also checks the configured category and reports where a verified
 document could go if the proposed location is free and unambiguous.
 
+`afu reconcile-archive-routing` looks for archive cards that already say a PDF
+should be split. It shows where the files would go. If you confirm, it moves
+the eligible files together into the splitting tray and keeps a record that
+lets it resume an interrupted move. Cards that merely ask for manual review
+stay in the archive.
+
 Sidecars should be written atomically: prepare a complete replacement, flush it safely, and then swap it into place. A half-written card is worse than no new card.
 
 The current normal scan writes a JSON sidecar, and optionally Markdown, beside the inbox PDF before moving it. If a same-stem sibling already exists, that write can silently replace it and the later move can remove the replacement from the inbox. Until collision-safe sibling creation is implemented, use a clean inbox containing PDFs only and retain backups.

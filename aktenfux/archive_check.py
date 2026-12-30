@@ -5,10 +5,11 @@ import os
 import re
 import stat
 from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
+from hashlib import sha256
 from pathlib import Path
 from typing import BinaryIO
 from unicodedata import normalize
@@ -59,6 +60,14 @@ class ArchiveCheckResult:
     pdf_candidates: int
     verified_pairs: int
     findings: tuple[ArchiveFinding, ...]
+
+
+@dataclass(frozen=True)
+class VerifiedArchivePair:
+    document: SidecarDocument
+    pdf_snapshot: os.stat_result
+    sidecar_snapshot: os.stat_result
+    sidecar_sha256: str
 
 
 class _UnsafeEntry(OSError):
@@ -155,31 +164,35 @@ def _open_archive_file(root: Path, path: Path) -> Iterator[BinaryIO]:
             raise OSError("Archive entry changed during read.")
 
 
-def _inspect_pair(
-    root: Path,
-    pdf: Path,
-    sidecar: Path,
-    allowed_categories: list[str],
-) -> list[ArchiveFinding]:
+def read_verified_archive_pair(
+    root: Path, pdf: Path, sidecar: Path,
+) -> tuple[VerifiedArchivePair | None, list[ArchiveFinding]]:
+    """Validate an archived pair and retain its observed file identities."""
     pdf_relative = pdf.relative_to(root)
     reading = sidecar
     try:
         with _open_archive_file(root, sidecar) as stream:
             payload = stream.read(_MAX_SIDECAR_BYTES + 1)
+            sidecar_snapshot = os.fstat(stream.fileno())
         if len(payload) > _MAX_SIDECAR_BYTES:
-            return [ArchiveFinding(FindingKind.SIDECAR_TOO_LARGE, sidecar.relative_to(root))]
+            return None, [ArchiveFinding(FindingKind.SIDECAR_TOO_LARGE, sidecar.relative_to(root))]
         document = SidecarDocument.model_validate_json(payload)
         if not document.id.strip() or not _SHA256.fullmatch(document.sha256):
-            return [ArchiveFinding(FindingKind.INVALID_SIDECAR, sidecar.relative_to(root))]
+            return None, [ArchiveFinding(FindingKind.INVALID_SIDECAR, sidecar.relative_to(root))]
         reading = pdf
         with _open_archive_file(root, pdf) as stream:
             digest = sha256_stream(stream)
+            pdf_snapshot = os.fstat(stream.fileno())
+        reading = sidecar
+        _check_directory(root, sidecar.parent)
+        if not _same_snapshot(sidecar_snapshot, _file_snapshot(sidecar)):
+            raise OSError("Archive sidecar changed before verification completed.")
     except ValidationError:
-        return [ArchiveFinding(FindingKind.INVALID_SIDECAR, sidecar.relative_to(root))]
+        return None, [ArchiveFinding(FindingKind.INVALID_SIDECAR, sidecar.relative_to(root))]
     except _UnsafeEntry:
-        return [ArchiveFinding(FindingKind.UNSAFE_ENTRY, reading.relative_to(root))]
+        return None, [ArchiveFinding(FindingKind.UNSAFE_ENTRY, reading.relative_to(root))]
     except OSError:
-        return [ArchiveFinding(FindingKind.UNREADABLE_OR_CHANGED, reading.relative_to(root))]
+        return None, [ArchiveFinding(FindingKind.UNREADABLE_OR_CHANGED, reading.relative_to(root))]
 
     findings = []
     # Compare recorded locations lexically. The sidecar never supplies a read path.
@@ -189,7 +202,9 @@ def _inspect_pair(
         findings.append(ArchiveFinding(FindingKind.STATUS_MISMATCH, pdf_relative))
     if document.sha256.lower() != digest:
         findings.append(ArchiveFinding(FindingKind.HASH_MISMATCH, pdf_relative))
-    return findings or _category_findings(root, pdf, document, allowed_categories)
+    if findings:
+        return None, findings
+    return VerifiedArchivePair(document, pdf_snapshot, sidecar_snapshot, sha256(payload).hexdigest()), []
 
 
 def _category_findings(
@@ -283,9 +298,10 @@ def _check_preview_claims(
     return checked
 
 
-def check_archive(config: AktenfuxConfig) -> ArchiveCheckResult:
-    """Inspect nested archive pairs and distinguish findings from an empty archive."""
-    root = validate_archive_root(config)
+def scan_archive_pairs(
+    root: Path, inspect_pair: Callable[[Path, Path, Path], list[ArchiveFinding]],
+) -> ArchiveCheckResult:
+    """Inventory a validated root and dispatch canonical pairs to an inspector."""
     directories = [root]
     findings: list[ArchiveFinding] = []
     directory_names: dict[tuple[str, ...], dict[str, str | None]] = {}
@@ -344,10 +360,22 @@ def check_archive(config: AktenfuxConfig) -> ArchiveCheckResult:
                 if pdf.suffix != ".pdf" or sidecar.name != sidecar_path_for(pdf).name:
                     findings.append(ArchiveFinding(FindingKind.NONCANONICAL_PAIR, pdf.relative_to(root)))
                     continue
-                pair_findings = _inspect_pair(root, pdf, sidecar, config.allowed_top_level_categories)
+                pair_findings = inspect_pair(root, pdf, sidecar)
                 findings.extend(pair_findings)
                 verified_pairs += not pair_findings
 
     return ArchiveCheckResult(
         pdf_candidates, verified_pairs, tuple(_check_preview_claims(findings, directory_names)),
     )
+
+
+def check_archive(config: AktenfuxConfig) -> ArchiveCheckResult:
+    """Inspect nested archive pairs and distinguish findings from an empty archive."""
+
+    def inspect(root: Path, pdf: Path, sidecar: Path) -> list[ArchiveFinding]:
+        verified, findings = read_verified_archive_pair(root, pdf, sidecar)
+        if verified is None:
+            return findings
+        return _category_findings(root, pdf, verified.document, config.allowed_top_level_categories)
+
+    return scan_archive_pairs(validate_archive_root(config), inspect)

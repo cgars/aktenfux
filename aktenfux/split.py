@@ -8,13 +8,14 @@ import json
 import logging
 import os
 import re
+import shutil
 import stat
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, BinaryIO, Callable, Iterable
 
 from pypdf import PdfReader, PdfWriter
 
@@ -371,6 +372,18 @@ def _read_sidecar_validated(sidecar_path: Path) -> SidecarDocument:
         raise SplitError(f"Sidecar for {sidecar_path.stem}.pdf is invalid.") from exc
 
 
+def _archive_routing_pending(pdf_path: Path, root: Path) -> bool:
+    from aktenfux.archive_routing_move import (  # noqa: PLC0415
+        RoutingMoveError,
+        is_archive_routing_pending,
+    )
+
+    try:
+        return is_archive_routing_pending(root, pdf_path.name)
+    except RoutingMoveError as exc:
+        raise SplitError("Could not verify the archive routing state of a Split candidate.") from exc
+
+
 def _find_source_by_document_id(
     root: Path,
     *,
@@ -382,6 +395,8 @@ def _find_source_by_document_id(
 
     matches: list[tuple[Path, Path, SidecarDocument]] = []
     for pdf_path in sorted(root.glob("*.pdf")):
+        if root_label == "_Split" and _archive_routing_pending(pdf_path, root):
+            continue
         sidecar_path = sidecar_path_for(pdf_path)
         try:
             _validate_direct_regular_file(sidecar_path, root=root, suffix=".json")
@@ -866,6 +881,8 @@ def list_split_documents(config: AktenfuxConfig) -> list[SplitDocumentSummary]:
     seen_ids: set[str] = set()
     for pdf_path in sorted(config.split_path.glob("*.pdf")):
         try:
+            if _archive_routing_pending(pdf_path, config.split_path):
+                continue
             _validate_direct_regular_file(pdf_path, root=config.split_path, suffix=".pdf")
             sidecar_path = sidecar_path_for(pdf_path)
             _validate_direct_regular_file(
@@ -1197,7 +1214,7 @@ def _hard_link_is_unsupported(exc: OSError) -> bool:
     return exc.errno in unsupported_errnos or getattr(exc, "winerror", None) in {1, 50}
 
 
-def _write_bytes_exclusive_fallback(path: Path, data: bytes) -> None:
+def _write_bytes_exclusive_fallback(path: Path, data: bytes | BinaryIO) -> None:
     """Create *path* without overwrite when hard-link publication is unavailable."""
     fd: int | None = None
     created = False
@@ -1212,7 +1229,10 @@ def _write_bytes_exclusive_fallback(path: Path, data: bytes) -> None:
         created_identity = (opened_stat.st_dev, opened_stat.st_ino)
         with os.fdopen(fd, "wb") as fh:
             fd = None
-            fh.write(data)
+            if isinstance(data, bytes):
+                fh.write(data)
+            else:
+                shutil.copyfileobj(data, fh)
             fh.flush()
             os.fsync(fh.fileno())
         completed = True
@@ -1232,7 +1252,7 @@ def _write_bytes_exclusive_fallback(path: Path, data: bytes) -> None:
                 pass
 
 
-def _write_bytes_exclusive(path: Path, data: bytes) -> None:
+def _write_bytes_exclusive(path: Path, data: bytes | BinaryIO) -> None:
     fd: int | None = None
     tmp_path: Path | None = None
     try:
@@ -1242,19 +1262,24 @@ def _write_bytes_exclusive(path: Path, data: bytes) -> None:
         tmp_path = Path(tmp_name)
         with os.fdopen(fd, "wb") as fh:
             fd = None
-            fh.write(data)
+            if isinstance(data, bytes):
+                fh.write(data)
+            else:
+                shutil.copyfileobj(data, fh)
             fh.flush()
             os.fsync(fh.fileno())
         try:
             os.link(tmp_path, path, follow_symlinks=False)
         except FileExistsError as exc:
             raise SplitError(f"Output collision for {path.name}.") from exc
-        except NotImplementedError:
-            _write_bytes_exclusive_fallback(path, data)
-        except OSError as exc:
-            if not _hard_link_is_unsupported(exc):
+        except (NotImplementedError, OSError) as exc:
+            if isinstance(exc, OSError) and not _hard_link_is_unsupported(exc):
                 raise
-            _write_bytes_exclusive_fallback(path, data)
+            if isinstance(data, bytes):
+                _write_bytes_exclusive_fallback(path, data)
+            else:
+                with tmp_path.open("rb") as staged:
+                    _write_bytes_exclusive_fallback(path, staged)
     except OSError as exc:
         raise SplitError(f"Could not write split output '{path.name}'.") from exc
     finally:
