@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import re
 import stat
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -16,6 +16,7 @@ from unicodedata import normalize
 from pydantic import ValidationError
 
 from aktenfux.config import AktenfuxConfig
+from aktenfux.filenames import category_scoped_archive_folder, category_to_archive_folder
 from aktenfux.schema import SidecarDocument
 from aktenfux.storage import paths_overlap, sha256_stream, sidecar_path_for
 
@@ -40,12 +41,17 @@ class FindingKind(StrEnum):
     PATH_MISMATCH = "path_mismatch"
     STATUS_MISMATCH = "status_mismatch"
     HASH_MISMATCH = "hash_mismatch"
+    CATEGORY_NOT_ALLOWED = "category_not_allowed"
+    CATEGORY_FOLDER_MISMATCH = "category_folder_mismatch"
+    CATEGORY_PREVIEW_COLLISION = "category_preview_collision"
+    CATEGORY_PREVIEW_UNAVAILABLE = "category_preview_unavailable"
 
 
 @dataclass(frozen=True)
 class ArchiveFinding:
     kind: FindingKind
     relative_path: Path
+    preview_relative_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -68,7 +74,8 @@ def _is_link(metadata: os.stat_result) -> bool:
     return stat.S_ISLNK(metadata.st_mode) or bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def _archive_root(config: AktenfuxConfig) -> Path:
+def validate_archive_root(config: AktenfuxConfig, *, allow_missing: bool = False) -> Path:
+    """Validate the configured archive before inspection or approval."""
     name = config.archive_dir
     if not isinstance(name, str) or name in {"", ".", ".."} or any(
         character in name for character in "/\\:\0"
@@ -76,8 +83,13 @@ def _archive_root(config: AktenfuxConfig) -> Path:
         raise ArchiveCheckError("Archive must be a direct child of base_dir.")
     root = config.archive_path
     try:
-        metadata = root.lstat()
-        if _is_link(metadata) or not stat.S_ISDIR(metadata.st_mode):
+        try:
+            metadata = root.lstat()
+        except FileNotFoundError:
+            if not allow_missing:
+                raise
+            metadata = None
+        if metadata is not None and (_is_link(metadata) or not stat.S_ISDIR(metadata.st_mode)):
             raise ArchiveCheckError("Archive must be a regular directory without links.")
         for other in (
             config.inbox_path,
@@ -90,7 +102,7 @@ def _archive_root(config: AktenfuxConfig) -> Path:
             if (
                 paths_overlap(root, other)
                 or paths_overlap(root, other.resolve())
-                or (other.exists() and root.samefile(other))
+                or (metadata is not None and other.exists() and root.samefile(other))
             ):
                 raise ArchiveCheckError("Archive overlaps another lifecycle directory.")
     except ArchiveCheckError:
@@ -143,7 +155,12 @@ def _open_archive_file(root: Path, path: Path) -> Iterator[BinaryIO]:
             raise OSError("Archive entry changed during read.")
 
 
-def _inspect_pair(root: Path, pdf: Path, sidecar: Path) -> list[ArchiveFinding]:
+def _inspect_pair(
+    root: Path,
+    pdf: Path,
+    sidecar: Path,
+    allowed_categories: list[str],
+) -> list[ArchiveFinding]:
     pdf_relative = pdf.relative_to(root)
     reading = sidecar
     try:
@@ -172,14 +189,106 @@ def _inspect_pair(root: Path, pdf: Path, sidecar: Path) -> list[ArchiveFinding]:
         findings.append(ArchiveFinding(FindingKind.STATUS_MISMATCH, pdf_relative))
     if document.sha256.lower() != digest:
         findings.append(ArchiveFinding(FindingKind.HASH_MISMATCH, pdf_relative))
-    return findings
+    return findings or _category_findings(root, pdf, document, allowed_categories)
+
+
+def _category_findings(
+    root: Path,
+    pdf: Path,
+    document: SidecarDocument,
+    allowed_categories: list[str],
+) -> list[ArchiveFinding]:
+    pdf_relative = pdf.relative_to(root)
+    category = document.category
+    if not category or category not in allowed_categories:
+        return [ArchiveFinding(FindingKind.CATEGORY_NOT_ALLOWED, pdf_relative)]
+    try:
+        expected_top_level = category_to_archive_folder(
+            category, allowed_categories=allowed_categories,
+        )
+    except ValueError:
+        return [ArchiveFinding(FindingKind.CATEGORY_NOT_ALLOWED, pdf_relative)]
+    actual_top_level = pdf_relative.parts[0] if len(pdf_relative.parts) > 1 else None
+    if actual_top_level == expected_top_level:
+        return []
+    try:
+        destination = Path(category_scoped_archive_folder(
+            category, document.suggested_folder, allowed_categories=allowed_categories,
+        )) / pdf.name
+    except ValueError:
+        return [
+            ArchiveFinding(FindingKind.CATEGORY_FOLDER_MISMATCH, pdf_relative),
+            ArchiveFinding(FindingKind.CATEGORY_PREVIEW_UNAVAILABLE, pdf_relative),
+        ]
+    return [ArchiveFinding(FindingKind.CATEGORY_FOLDER_MISMATCH, pdf_relative, destination)]
+
+
+def _preview_files(preview: Path) -> tuple[Path, Path, Path]:
+    return preview, sidecar_path_for(preview), preview.with_suffix(".md")
+
+
+def _preview_blocker(
+    preview: Path,
+    directory_names: dict[tuple[str, ...], dict[str, str | None]],
+) -> FindingKind | None:
+    """Check a preview against observed names without traversing a proposed destination."""
+    for level, component in enumerate(preview.parent.parts):
+        siblings = directory_names.get(preview.parts[:level])
+        if siblings is None:
+            return FindingKind.CATEGORY_PREVIEW_UNAVAILABLE
+        key = _name_key(component)
+        if key not in siblings:
+            return None
+        if siblings[key] != component:
+            return FindingKind.CATEGORY_PREVIEW_COLLISION
+    siblings = directory_names.get(preview.parent.parts)
+    if siblings is None:
+        return FindingKind.CATEGORY_PREVIEW_UNAVAILABLE
+    if any(_name_key(path.name) in siblings for path in _preview_files(preview)):
+        return FindingKind.CATEGORY_PREVIEW_COLLISION
+    return None
+
+
+def _check_preview_claims(
+    findings: list[ArchiveFinding],
+    directory_names: dict[tuple[str, ...], dict[str, str | None]],
+) -> list[ArchiveFinding]:
+    file_claims: Counter[str] = Counter()
+    directory_claims: set[str] = set()
+    for finding in findings:
+        preview = finding.preview_relative_path
+        if preview is None:
+            continue
+        file_claims.update(_name_key(path.as_posix()) for path in _preview_files(preview))
+        directory_claims.update(_name_key(path.as_posix()) for path in preview.parents)
+    conflicting_paths = set(file_claims) & directory_claims
+    conflicting_paths.update(path for path, count in file_claims.items() if count > 1)
+
+    checked: list[ArchiveFinding] = []
+    for finding in findings:
+        preview = finding.preview_relative_path
+        if preview is None:
+            checked.append(finding)
+            continue
+        claimed_paths = (*_preview_files(preview), *preview.parents)
+        if any(_name_key(path.as_posix()) in conflicting_paths for path in claimed_paths):
+            blocker = FindingKind.CATEGORY_PREVIEW_COLLISION
+        else:
+            blocker = _preview_blocker(preview, directory_names)
+        if blocker is None:
+            checked.append(finding)
+        else:
+            checked.append(ArchiveFinding(finding.kind, finding.relative_path))
+            checked.append(ArchiveFinding(blocker, finding.relative_path))
+    return checked
 
 
 def check_archive(config: AktenfuxConfig) -> ArchiveCheckResult:
     """Inspect nested archive pairs and distinguish findings from an empty archive."""
-    root = _archive_root(config)
+    root = validate_archive_root(config)
     directories = [root]
     findings: list[ArchiveFinding] = []
+    directory_names: dict[tuple[str, ...], dict[str, str | None]] = {}
     pdf_candidates = verified_pairs = 0
     while directories:
         directory = directories.pop()
@@ -195,7 +304,11 @@ def check_archive(config: AktenfuxConfig) -> ArchiveCheckResult:
             continue
 
         groups: dict[str, list[Path]] = defaultdict(list)
+        siblings: dict[str, str | None] = {}
+        directory_names[directory.relative_to(root).parts] = siblings
         for entry in entries:
+            key = _name_key(entry.name)
+            siblings[key] = None if key in siblings else entry.name
             suffix = entry.suffix.lower()
             try:
                 metadata = entry.lstat()
@@ -231,8 +344,10 @@ def check_archive(config: AktenfuxConfig) -> ArchiveCheckResult:
                 if pdf.suffix != ".pdf" or sidecar.name != sidecar_path_for(pdf).name:
                     findings.append(ArchiveFinding(FindingKind.NONCANONICAL_PAIR, pdf.relative_to(root)))
                     continue
-                pair_findings = _inspect_pair(root, pdf, sidecar)
+                pair_findings = _inspect_pair(root, pdf, sidecar, config.allowed_top_level_categories)
                 findings.extend(pair_findings)
                 verified_pairs += not pair_findings
 
-    return ArchiveCheckResult(pdf_candidates, verified_pairs, tuple(findings))
+    return ArchiveCheckResult(
+        pdf_candidates, verified_pairs, tuple(_check_preview_claims(findings, directory_names)),
+    )

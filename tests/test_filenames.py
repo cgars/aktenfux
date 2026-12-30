@@ -6,6 +6,8 @@ from pathlib import Path
 import pytest
 
 from aktenfux.filenames import (
+    category_scoped_archive_folder,
+    category_to_archive_folder,
     make_suggested_filename,
     make_suggested_folder,
     normalize_unicode,
@@ -134,6 +136,24 @@ class TestMakeSuggestedFolder:
         # Slashes should only appear as separators between components, not within
         for part in result.split("/"):
             assert "/" not in part
+
+
+@pytest.mark.parametrize("category", [".", "..", "Filing.", "AUX"])
+def test_archive_category_requires_a_portable_folder(category):
+    with pytest.raises(ValueError):
+        category_to_archive_folder(category, allowed_categories=[category])
+
+
+@pytest.mark.parametrize("alias", ["tax-returns", "Tax-Returns", "Tax Returns!"])
+def test_archive_category_rejects_ambiguous_folder_mapping(alias):
+    with pytest.raises(ValueError):
+        category_to_archive_folder("Tax Returns", allowed_categories=["Tax Returns", alias])
+
+
+def test_category_folder_uses_only_valid_lower_levels():
+    assert category_scoped_archive_folder(
+        "Taxes", "Invoices/./../Statements", allowed_categories=["Taxes"]
+    ) == "Taxes/Statements"
 
 
 class TestResolveCollision:

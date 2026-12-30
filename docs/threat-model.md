@@ -185,6 +185,11 @@ The current implementation includes useful controls:
   file bytes. The default report contains counts and finding codes only.
   Archive-relative filenames require explicit terminal opt-in. Run the check
   against a quiet local archive because it does not lock other writers.
+  Category previews use the configured folder mapping for verified pairs and
+  suppress proposals when the target is occupied or ambiguous.
+- archive approval takes the top-level folder from a configured category.
+  Model replies with no allowed category stay unclassified in review.
+  Category validation is repeated at approval using the active configuration.
 - `afu split-suggest` and `POST /api/split/suggest` are read-only for Aktenfux storage: they validate one `_Split` source snapshot, pass bounded page evidence through the inference boundary, and return bounded advisory candidates/warnings only;
 - `afu split` requires explicit boundaries and confirmation, revalidates source
   identity (document ID, sidecar/PDF SHA-256, page count, boundaries), validates

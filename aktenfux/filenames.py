@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Callable, Collection
 from pathlib import Path
 
 # Maximum total length for a suggested filename (without extension).
@@ -13,6 +14,8 @@ _MAX_STEM_LENGTH = 120
 # If you need to support additional Unicode characters, extend this pattern.
 _SAFE_PATTERN = re.compile(r"[^\w\s\-_.äöüÄÖÜß]", re.UNICODE)
 _WHITESPACE_PATTERN = re.compile(r"\s+")
+_PATH_SEPARATOR_PATTERN = re.compile(r"[\\/]+")
+_WINDOWS_RESERVED_NAME = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])", re.IGNORECASE)
 
 
 def sanitize_component(value: str) -> str:
@@ -79,9 +82,47 @@ def make_suggested_folder(category: str, correspondent: str | None, topic: str) 
     return "/".join(p for p in parts if p)
 
 
-def resolve_collision(target: Path) -> Path:
+def _archive_folder_component(value: str) -> str:
+    component = sanitize_path_component(unicodedata.normalize("NFC", value))
+    if component.endswith(".") or _WINDOWS_RESERVED_NAME.fullmatch(component.split(".", 1)[0]):
+        return ""
+    return component
+
+
+def category_to_archive_folder(category: str, *, allowed_categories: Collection[str]) -> str:
+    """Return the portable folder uniquely assigned to an allowed category."""
+    if category not in allowed_categories:
+        raise ValueError("Category is not allowed by the current configuration.")
+    folder = _archive_folder_component(category)
+    if not folder:
+        raise ValueError("Category does not map to a usable archive folder.")
+    key = unicodedata.normalize("NFC", folder).casefold()
+    if any(
+        unicodedata.normalize("NFC", _archive_folder_component(other)).casefold() == key
+        for other in allowed_categories if other != category
+    ):
+        raise ValueError("Multiple configured categories map to the same archive folder.")
+    return folder
+
+
+def category_scoped_archive_folder(
+    category: str, suggested_folder: str, *, allowed_categories: Collection[str],
+) -> str:
+    """Build a category-scoped archive folder from sidecar metadata.
+
+    The top-level component is always derived from *category*.
+    Lower-level components are retained from *suggested_folder* through
+    sanitization, excluding its untrusted top-level component.
+    """
+    top_level = category_to_archive_folder(category, allowed_categories=allowed_categories)
+    parts = [segment for segment in _PATH_SEPARATOR_PATTERN.split(suggested_folder or "") if segment]
+    lower_levels = [_archive_folder_component(part) for part in parts[1:]]
+    return "/".join(part for part in [top_level, *lower_levels] if part)
+
+
+def resolve_collision(target: Path, *, is_occupied: Callable[[Path], bool] = Path.exists) -> Path:
     """If *target* exists, append a counter suffix (_001, _002, …) until unique."""
-    if not target.exists():
+    if not is_occupied(target):
         return target
 
     stem = target.stem
@@ -90,7 +131,7 @@ def resolve_collision(target: Path) -> Path:
 
     for i in range(1, 1000):
         candidate = parent / f"{stem}_{i:03d}{suffix}"
-        if not candidate.exists():
+        if not is_occupied(candidate):
             return candidate
 
     raise RuntimeError(f"Could not find a free filename for {target}")

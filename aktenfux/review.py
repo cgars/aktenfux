@@ -110,7 +110,7 @@ def print_review_table(sidecars: list[SidecarDocument]) -> None:
             s.document_date or "",
             s.correspondent or "",
             s.document_type,
-            s.category,
+            s.category or "Unclassified",
             s.summary_short[:60] if s.summary_short else "",
             "✓" if s.action_required else "",
             multi_doc_display(s),

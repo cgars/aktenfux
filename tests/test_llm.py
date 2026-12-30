@@ -51,6 +51,45 @@ _PLAIN_SUMMARY = (
 )
 
 
+@pytest.mark.parametrize("with_other", [False, True], ids=["without-other", "with-other"])
+def test_analysis_and_repair_prompts_obey_configured_categories(with_other):
+    categories = ["Steuern", 'Prüfung "2026"']
+    if with_other:
+        categories.append("Other")
+    response = json.loads(_VALID_ANALYSIS_JSON)
+    response["category"] = "Steuern"
+
+    with patch(
+        "aktenfux.llm._call_ollama",
+        side_effect=[_PLAIN_SUMMARY, "invalid JSON", json.dumps(response)],
+    ) as ollama:
+        result, _ = analyze_document(
+            "Synthetic OCR",
+            base_url="http://localhost:11434",
+            model="test",
+            language="de",
+            allowed_categories=categories,
+        )
+
+    assert result.category == "Steuern"
+    assert ollama.call_count == 3
+    for request in ollama.call_args_list[1:]:
+        _, _, system_prompt, prompt = request.args
+        prefix = "Allowed categories: "
+        category_line = next(line for line in prompt.splitlines() if line.startswith(prefix))
+        assert json.loads(category_line.removeprefix(prefix)) == categories
+        example, _ = json.JSONDecoder().raw_decode(prompt.split("Example structure:\n", 1)[1])
+        assert example["category"] is None or example["category"] in categories
+        assert "Invoices" not in example["suggested_folder"]
+        assert "'Other'" not in system_prompt
+        guidance = next(line for line in prompt.splitlines() if line.startswith("- category:"))
+        assert "exact" in guidance and "specific" in guidance
+        if with_other:
+            assert 'use "Other"' in guidance
+        else:
+            assert "use JSON null" in guidance
+
+
 def test_split_suggestion_prompt_defines_before_page_as_new_document_start():
     prompt = _SPLIT_SUGGEST_SYSTEM_PROMPT
 

@@ -1,6 +1,7 @@
 """Tests for the --all flag on the approve and reject CLI commands."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -36,6 +37,8 @@ def _write_sidecar(
     doc_id: str,
     *,
     document_integrity: dict[str, object] | None = None,
+    category: str = "Other",
+    suggested_folder: str | None = None,
 ) -> Path:
     """Create a minimal PDF and its sidecar JSON in *directory*."""
     directory.mkdir(parents=True, exist_ok=True)
@@ -52,6 +55,8 @@ def _write_sidecar(
         current_path=str(pdf),
         sha256="a" * 64,
         suggested_filename=pdf_name,
+        category=category,
+        suggested_folder=suggested_folder if suggested_folder is not None else category,
         status="review",
         **sidecar_kwargs,
     )
@@ -82,8 +87,8 @@ class TestApproveAll:
         # Documents should have moved out of _Review
         assert not (review_dir / "doc1.pdf").exists()
         assert not (review_dir / "doc2.pdf").exists()
-        assert (cfg.archive_path / "doc1.pdf").exists()
-        assert (cfg.archive_path / "doc2.pdf").exists()
+        assert (cfg.archive_path / "Other" / "doc1.pdf").exists()
+        assert (cfg.archive_path / "Other" / "doc2.pdf").exists()
 
 
     def test_approve_all_routes_split_recommendations_to_split_folder(self, tmp_path):
@@ -109,7 +114,7 @@ class TestApproveAll:
         assert result.exit_code == 0, result.output
         assert "normal000000001" in result.output
         assert "split00000000002" in result.output
-        assert (cfg.archive_path / "normal.pdf").exists()
+        assert (cfg.archive_path / "Other" / "normal.pdf").exists()
         assert (cfg.split_path / "split.pdf").exists()
         assert not (cfg.archive_path / "split.pdf").exists()
         assert not (review_dir / "normal.pdf").exists()
@@ -242,7 +247,7 @@ class TestApproveAll:
         assert result.exit_code == 0, result.output
         assert "Approved: manual0000000004" in result.output
         assert not (review_dir / "manual-single.pdf").exists()
-        assert (cfg.archive_path / "manual-single.pdf").exists()
+        assert (cfg.archive_path / "Other" / "manual-single.pdf").exists()
         assert not (cfg.split_path / "manual-single.pdf").exists()
 
     def test_approve_all_mixed_batch_routes_and_skips_correctly(self, tmp_path):
@@ -278,7 +283,7 @@ class TestApproveAll:
             result = runner.invoke(app, ["approve", "--all"])
 
         assert result.exit_code == 0, result.output
-        assert (cfg.archive_path / "normal-mixed.pdf").exists()
+        assert (cfg.archive_path / "Other" / "normal-mixed.pdf").exists()
         assert (cfg.split_path / "possible-mixed.pdf").exists()
         assert (review_dir / "manual-mixed.pdf").exists()
         assert "Approved: normal0000000001" in result.output
@@ -374,6 +379,163 @@ class TestApproveAll:
             response = client.get("/api/split/documents")
             assert response.status_code == 200, response.text
             assert [document["id"] for document in response.json()] == [sidecar.id]
+
+    def test_approve_routes_valid_category_even_when_suggested_folder_top_level_differs(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        review_dir = cfg.review_path
+        _write_sidecar(
+            review_dir,
+            "category-route.pdf",
+            "category000000001",
+            category="Taxes",
+            suggested_folder="Invoices/Test-GmbH",
+        )
+
+        approve_document("category000000001", cfg)
+
+        assert (cfg.archive_path / "Taxes" / "Test-GmbH" / "category-route.pdf").exists()
+        assert not (cfg.archive_path / "Invoices" / "Test-GmbH" / "category-route.pdf").exists()
+
+    def test_approve_all_routes_existing_review_sidecar_by_validated_category(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        review_dir = cfg.review_path
+        _write_sidecar(
+            review_dir,
+            "bulk-route.pdf",
+            "category000000002",
+            category="Taxes",
+            suggested_folder="Invoices/Test-GmbH",
+        )
+
+        with patch("aktenfux.cli._load_config", return_value=cfg):
+            result = runner.invoke(app, ["approve", "--all"])
+
+        assert result.exit_code == 0, result.output
+        assert (cfg.archive_path / "Taxes" / "Test-GmbH" / "bulk-route.pdf").exists()
+        assert not (cfg.archive_path / "Invoices" / "Test-GmbH" / "bulk-route.pdf").exists()
+
+    def test_approve_rejects_unknown_category_when_other_not_allowed(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        cfg.allowed_top_level_categories = ["Taxes"]
+        review_dir = cfg.review_path
+        _write_sidecar(
+            review_dir,
+            "unknown-category.pdf",
+            "category000000003",
+            category="Invoices",
+            suggested_folder="Invoices/Test-GmbH",
+        )
+
+        with patch("aktenfux.cli._load_config", return_value=cfg):
+            result = runner.invoke(app, ["approve", "category000000003"])
+
+        assert result.exit_code == 1, result.output
+        assert "is not allowed" in result.output
+        assert "config.yaml" in result.output
+        assert "update the sidecar category" in result.output
+        assert (review_dir / "unknown-category.pdf").exists()
+        assert not any(cfg.archive_path.rglob("unknown-category.pdf"))
+
+    def test_approve_all_skips_unknown_category_and_continues(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        cfg.allowed_top_level_categories = ["Taxes"]
+        review_dir = cfg.review_path
+        _write_sidecar(
+            review_dir,
+            "blocked.pdf",
+            "category000000004",
+            category="Invoices",
+            suggested_folder="Invoices/Blocked",
+        )
+        _write_sidecar(
+            review_dir,
+            "accepted.pdf",
+            "category000000005",
+            category="Taxes",
+            suggested_folder="Taxes/Accepted",
+        )
+
+        with patch("aktenfux.cli._load_config", return_value=cfg):
+            result = runner.invoke(app, ["approve", "--all"])
+
+        assert result.exit_code == 0, result.output
+        assert "Skipped (approval blocked): category000000004" in result.output
+        assert (review_dir / "blocked.pdf").exists()
+        assert not any(cfg.archive_path.rglob("blocked.pdf"))
+        assert not (review_dir / "accepted.pdf").exists()
+        assert (cfg.archive_path / "Taxes" / "Accepted" / "accepted.pdf").exists()
+
+    def test_approve_accepts_other_only_when_other_is_allowed(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        cfg.allowed_top_level_categories = ["Taxes", "Other"]
+        review_dir = cfg.review_path
+        _write_sidecar(
+            review_dir,
+            "other-valid.pdf",
+            "category000000006",
+            category="Other",
+            suggested_folder="Invoices/Test-GmbH",
+        )
+
+        approve_document("category000000006", cfg)
+
+        assert (cfg.archive_path / "Other" / "Test-GmbH" / "other-valid.pdf").exists()
+        assert not (review_dir / "other-valid.pdf").exists()
+
+    @pytest.mark.parametrize("bulk", [False, True], ids=["single", "bulk"])
+    def test_approval_keeps_legacy_sidecar_without_explicit_category_in_review(self, tmp_path, bulk):
+        cfg = _make_config(tmp_path)
+        cfg.allowed_top_level_categories = ["Taxes", "Other"]
+        document_id = "legacy0000000001"
+        pdf = _write_sidecar(cfg.review_path, "legacy.pdf", document_id)
+        sidecar = pdf.with_suffix(".json")
+        payload = json.loads(sidecar.read_text(encoding="utf-8"))
+        del payload["category"]
+        sidecar.write_text(json.dumps(payload), encoding="utf-8")
+        original_sidecar = sidecar.read_bytes()
+
+        with patch("aktenfux.cli._load_config", return_value=cfg):
+            result = runner.invoke(app, ["approve", "--all" if bulk else document_id])
+
+        assert result.exit_code == (0 if bulk else 1), result.output
+        assert "update the sidecar category" in result.output
+        assert pdf.is_file() and sidecar.read_bytes() == original_sidecar
+        assert not cfg.archive_path.exists()
+
+    def test_approval_revalidates_legacy_category_against_current_config(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        cfg.allowed_top_level_categories = ["Taxes", "Other"]
+        document_id = "legacy0000000002"
+        pdf = _write_sidecar(cfg.review_path, "legacy.pdf", document_id, category="Taxes ")
+        sidecar = pdf.with_suffix(".json")
+        original_sidecar = sidecar.read_bytes()
+
+        with patch("aktenfux.cli._load_config", return_value=cfg):
+            result = runner.invoke(app, ["approve", document_id])
+
+        assert result.exit_code == 1, result.output
+        assert "is not allowed" in result.output
+        assert pdf.is_file() and sidecar.read_bytes() == original_sidecar
+        assert not cfg.archive_path.exists()
+
+    def test_archive_approval_preserves_a_preexisting_sidecar(self, tmp_path):
+        cfg = _make_config(tmp_path)
+        document_id = "archive000000001"
+        pdf = _write_sidecar(cfg.review_path, "letter.pdf", document_id, category="Taxes")
+        category = cfg.archive_path / "Taxes"
+        category.mkdir(parents=True)
+        existing_sidecar = category / "letter.json"
+        existing_sidecar.write_bytes(b'{"synthetic": "original sidecar"}')
+
+        with patch("aktenfux.cli._load_config", return_value=cfg):
+            result = runner.invoke(app, ["approve", document_id])
+
+        assert result.exit_code == 0, result.output
+        assert existing_sidecar.read_bytes() == b'{"synthetic": "original sidecar"}'
+        assert not pdf.exists() and not (category / pdf.name).exists()
+        archived_pdf = category / "letter_001.pdf"
+        assert archived_pdf.is_file()
+        assert read_sidecar(archived_pdf).current_path == str(archived_pdf)
 
     def test_empty_review_prints_message(self, tmp_path):
         cfg = _make_config(tmp_path)

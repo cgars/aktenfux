@@ -104,7 +104,7 @@ def write_markdown_summary(sidecar: SidecarDocument, pdf_path: Path) -> Path:
         f"**Date:** {sidecar.document_date or 'unknown'}",
         f"**From:** {sidecar.correspondent or 'Unknown'}",
         f"**Type:** {sidecar.document_type}",
-        f"**Category:** {sidecar.category}",
+        f"**Category:** {sidecar.category or 'Unclassified'}",
         "",
         "## Summary",
         "",

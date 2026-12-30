@@ -88,7 +88,7 @@ class TestDocumentAnalysis:
     def test_minimal_valid(self):
         da = DocumentAnalysis(document_integrity=VALID_INTEGRITY, )
         assert da.document_type == "Other"
-        assert da.category == "Other"
+        assert da.category is None
         assert da.confidence == 0.0
         assert da.action_required is False
 

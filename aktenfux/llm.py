@@ -38,8 +38,7 @@ _ANALYZE_SYSTEM_PROMPT = (
     "You are given a pre-written summary of a document. "
     "Extract structured metadata from the summary and reply ONLY with valid JSON. "
     "Do not invent information not mentioned in the summary. "
-    "If a value is not clearly present, use null, 'Other', or an empty list. "
-    "Use only the allowed categories. "
+    "Follow the field-specific rules for missing values and category selection. "
     "Create safe filenames. "
     "All human-readable content values in the JSON must be in the requested language; keep JSON field names, document_type, and category exactly as specified. suggested_folder and suggested_filename must be safe filesystem strings and do not need translation."
 )
@@ -81,7 +80,7 @@ _JSON_SCHEMA_TEMPLATE = """\
   "correspondent": "Example Corp GmbH",
   "document_type": "Invoice",
   "topic": "Annual Software License",
-  "category": "Invoices",
+  "category": null,
   "tags": ["invoice", "software", "annual"],
   "summary_short": "Invoice for annual software license renewal.",
   "summary": "Full multi-sentence description of what this document contains and its context.",
@@ -102,7 +101,7 @@ _JSON_SCHEMA_TEMPLATE = """\
     "invoice_numbers": ["RE-2024-12345"],
     "customer_numbers": ["K-98765"]
   },
-  "suggested_folder": "Invoices/Example-Corp",
+  "suggested_folder": "",
   "suggested_filename": "2024-03-15_Example-Corp_Invoice_Software-License.pdf",
   "confidence": 0.90,
   "document_integrity": {
@@ -120,6 +119,7 @@ _JSON_FIELD_CONSTRAINTS = (
     "Field constraints:\n"
     "- document_date, deadline: use YYYY-MM-DD format, or null if not present in the document.\n"
     "- correspondent: name of the sender or issuer, or null if unknown.\n"
+    "- suggested_folder and suggested_filename: use an empty string when there is no suggestion.\n"
     "- document_type: must be exactly one of: "
     "Invoice, Contract, Notice, Policy, BankStatement, Letter, Receipt, Manual, Other.\n"
     "- action_summary: set to null when action_required is false.\n"
@@ -133,7 +133,7 @@ _JSON_FIELD_CONSTRAINTS = (
     "- summary_short: a single sentence, 120 characters maximum.\n"
     "- key_points: up to 5 short bullet points.\n"
     "- amounts: use decimal point as separator (e.g. 1500.00, not 1.500,00).\n"
-    "Use null for any field that is not present in the document."
+    "Use null for missing values unless the field has a specific rule."
 )
 
 
@@ -157,12 +157,15 @@ def _build_analysis_prompt(
     allowed_categories: list[str],
 ) -> str:
     language_label = _language_label(language)
-    categories_str = ", ".join(f'"{c}"' for c in allowed_categories)
+    category_fallback = 'use "Other"' if "Other" in allowed_categories else "use JSON null"
     return (
         f"Target language: {language_label}\n"
         f"IMPORTANT: All human-readable content values in the JSON (e.g. correspondent, topic, tags, summary_short, summary, key_points, action_summary, amounts.*.label, entities.*) MUST be in {language_label}. "
         "Keep JSON field names, document_type, and category exactly as specified. suggested_folder and suggested_filename MUST be safe filesystem path/filename strings and do not need to be translated.\n"
-        f"Allowed categories: [{categories_str}]\n\n"
+        f"Allowed categories: {json.dumps(allowed_categories, ensure_ascii=False)}\n"
+        "- category: choose the most specific applicable category from the allowed list. "
+        "Use the exact configured spelling and case regardless of document language. "
+        f"If no specific category applies, {category_fallback}.\n\n"
         "Return ONLY a JSON object with the same structure as the example below.\n"
         "Extract the actual values from the document summary; do not copy the example values.\n"
         "Also assess whether the PDF appears to contain one logical document or multiple separate documents. "
