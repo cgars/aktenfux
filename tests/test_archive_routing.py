@@ -261,3 +261,61 @@ def test_preview_reports_nested_location_and_destination(workspace):
     assert "bundle-id" in result.output
     assert "Invoices" in result.output and "2026" in result.output, result.output
     assert "_Split" in result.output and "bundle.pdf" in result.output, result.output
+
+
+def test_preview_preserves_distinct_destination_spacing(workspace):
+    config, config_path = workspace
+    pair(config.archive_path / "a  b.pdf", "double-space", evidence(True))
+    pair(config.archive_path / "a b.pdf", "single-space", evidence(True))
+
+    result = run(config_path)
+
+    assert result.exit_code == 0, result.output
+    assert '"_Split/a  b.pdf"' in result.output
+    assert '"_Split/a b.pdf"' in result.output
+
+
+def test_unverifiable_pair_counts_once_with_each_finding(workspace):
+    config, config_path = workspace
+    pair(
+        config.archive_path / "multi.pdf", "multi-id", evidence(True),
+        current_path="prior.pdf", sha256="0" * 64,
+    )
+
+    result = run(config_path)
+
+    assert result.exit_code == 1, result.output
+    counts(result.output, Scanned=1, **{"Invalid/errors": 1})
+    assert "path_mismatch" in result.output
+    assert "hash_mismatch" in result.output
+
+
+def test_identical_source_replacement_at_confirmation_is_refused(workspace):
+    config, config_path = workspace
+    pdf = config.archive_path / "multi.pdf"
+    pair(pdf, "multi-id", evidence(True))
+    import typer
+
+    def replace_then_confirm(*args, **kwargs):
+        replacement = pdf.with_suffix(".replacement")
+        replacement.write_bytes(pdf.read_bytes())
+        replacement.replace(pdf)
+        return True
+
+    with patch.object(typer, "confirm", side_effect=replace_then_confirm) as confirm:
+        result = run(config_path, "--apply")
+    assert confirm.called, result.output
+    assert result.exit_code == 1, result.output
+    assert pdf.exists() and pdf.with_suffix(".json").exists()
+    assert not (config.split_path / pdf.name).exists()
+
+
+def test_existing_split_document_id_under_different_name_is_refused(workspace):
+    config, config_path = workspace
+    pair(config.archive_path / "multi.pdf", "duplicate-id", evidence(True))
+    pair(config.split_path / "different.pdf", "duplicate-id", evidence(True))
+    before = snapshot(config.base_dir)
+    result = run(config_path, "--apply", "--yes")
+    assert result.exit_code == 1, result.output
+    assert "duplicate-id" in result.output
+    assert snapshot(config.base_dir) == before

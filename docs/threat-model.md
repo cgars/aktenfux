@@ -190,6 +190,12 @@ The current implementation includes useful controls:
 - archive approval takes the top-level folder from a configured category.
   Model replies with no allowed category stay unclassified in review.
   Category validation is repeated at approval using the active configuration.
+- `afu reconcile-archive-routing` defaults to a plan based on verified archive
+  pairs and the same integrity policy as approval. Apply requires a confirmed
+  plan, revalidates the sources and destinations, and writes transition
+  journals inside `_Split`. Ambiguous evidence and unverifiable artifacts
+  produce findings without moving their documents. The recovery path verifies
+  retained targets before removing archive sources.
 - `afu split-suggest` and `POST /api/split/suggest` are read-only for Aktenfux storage: they validate one `_Split` source snapshot, pass bounded page evidence through the inference boundary, and return bounded advisory candidates/warnings only;
 - `afu split` requires explicit boundaries and confirmation, revalidates source
   identity (document ID, sidecar/PDF SHA-256, page count, boundaries), validates

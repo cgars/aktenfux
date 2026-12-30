@@ -189,6 +189,7 @@ Current MVP warning: keep every lifecycle directory setting simple, relative, un
 | `afu reject <id>` | Move a document to `_Error` |
 | `afu reject --all` | Move all documents currently in `_Review` to `_Error` |
 | `afu archive-check [--show-paths]` | Inspect archived PDF/JSON pairs, report inconsistencies, and preview unambiguous category destinations |
+| `afu reconcile-archive-routing [--apply [--yes]]` | Preview archived multi-document scans and recover confirmed candidates into `_Split` |
 | `afu status` | Show document counts per folder |
 | `afu reprocess <id>` | Re-analyze a Review document with the LLM. The current command returns no structured success/error receipt; inspect `_Review`, `_Error`, and logs. With dry-run enabled and usable OCR it can create/access SQLite state, and after successful analysis it writes unsafe model-named JSON. |
 
@@ -229,6 +230,33 @@ not be checked safely. The preview only reports findings and proposed paths.
 
 The command returns 0 for an archive with no findings, 1 for findings, and 2
 when configuration or the archive root prevents the check from starting.
+
+### Recovering archived multi-document scans
+
+Run `afu reconcile-archive-routing --config /path/to/config.yaml` against a
+quiet workspace. The default preview uses the existing JSON sidecar and
+verifies the PDF's recorded location, approval status and SHA-256. It leaves
+document files, directories and SQLite as found. It neither parses the PDF
+contents nor calls a model.
+
+A positive multi-document flag or a recommendation to run split detection
+makes a verified pair eligible for recovery. A manual-review recommendation
+alone is ambiguous because the original approval could have been intentional.
+These documents stay in the archive and appear separately in the preview.
+Older documents without an integrity assessment remain in the archive.
+
+Review the listed paths and use `--apply` to confirm moving the eligible
+PDFs and their companions into direct-child paths in `_Split`. `--apply --yes`
+confirms the plan for unattended invocation. A changed plan requires a fresh
+preview. Collisions and unverifiable items are reported with exit status 1.
+Exit status 2 means the check could not start.
+
+After an interruption, repeat the preview and apply. The transition journal
+under `_Split/.archive-routing-transition` tracks which pair is being moved.
+Leave incomplete operation files in place so the command can verify and resume
+them. The Split filesystem must support hard links for exclusive publication.
+If publication is unavailable, the originals remain in the archive. An existing
+derived index row is updated when the optional SQLite index is enabled.
 
 ## 6. Security
 
