@@ -189,6 +189,7 @@ Current MVP warning: keep every lifecycle directory setting simple, relative, un
 | `afu reject <id>` | Move a document to `_Error` |
 | `afu reject --all` | Move all documents currently in `_Review` to `_Error` |
 | `afu archive-check [--show-paths]` | Inspect archived PDF/JSON pairs, report inconsistencies, and preview unambiguous category destinations |
+| `afu reconcile-archive-categories [--apply [--yes]]` | Preview or move verified misfiled pairs into their configured category folders |
 | `afu reconcile-archive-routing [--apply [--yes]]` | Preview archived multi-document scans and recover confirmed candidates into `_Split` |
 | `afu status` | Show document counts per folder |
 | `afu reprocess <id>` | Re-analyze a Review document with the LLM. The current command returns no structured success/error receipt; inspect `_Review`, `_Error`, and logs. With dry-run enabled and usable OCR it can create/access SQLite state, and after successful analysis it writes unsafe model-named JSON. |
@@ -230,6 +231,37 @@ not be checked safely. The preview only reports findings and proposed paths.
 
 The command returns 0 for an archive with no findings, 1 for findings, and 2
 when configuration or the archive root prevents the check from starting.
+
+### Consolidating existing archive categories
+
+```bash
+afu reconcile-archive-categories --config /path/to/config.yaml
+afu reconcile-archive-categories --config /path/to/config.yaml --apply
+```
+
+Inspect the preview against a quiet archive, then confirm the moves.
+Each destination uses the approved sidecar's category, the current category
+configuration, and the same folder rules as archive approval. It keeps the
+PDF filename. Missing or disallowed categories, invalid pairs, collisions,
+duplicate document IDs, and items awaiting manual review or split correction
+are reported and skipped.
+
+The command moves the original PDF bytes, the JSON sidecar, and any same-stem
+Markdown together. The sidecar keeps its metadata and records the new
+`current_path`. If configured, an existing SQLite index row is updated. The
+command does not build an index or create missing rows. It does not parse PDFs
+or invoke inference. The preview and a declined confirmation only read state
+and report archive-relative paths.
+
+Publication requires exclusive hard links from the staging area to the
+destination on the same filesystem. Old category folders are left in place.
+If interrupted, rerun the preview and apply to resume the same move. Keep
+`Archive/.archive-category-transition` with the archive during backup and restore.
+The inventory skips this private staging directory. A partially published pair
+outside staging can still appear as an archive-check finding until recovery.
+Exit code 1 indicates skipped findings or a failed move, even if other moves
+succeeded. Exit code 2 indicates invalid arguments, configuration, or recovery
+state that prevented planning.
 
 ### Recovering archived multi-document scans
 

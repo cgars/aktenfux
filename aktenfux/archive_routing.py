@@ -1,7 +1,6 @@
 """Plan and apply archive routing corrections from existing sidecar evidence."""
 from __future__ import annotations
 
-import os
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -20,7 +19,7 @@ from aktenfux.archive_check import (
 from aktenfux.archive_routing_move import (
     RouteCandidate,
     RoutingMoveError,
-    SourceSeal,
+    capture_candidate,
     list_pending_candidates,
     move_candidate,
     validate_candidate,
@@ -28,7 +27,6 @@ from aktenfux.archive_routing_move import (
 from aktenfux.config import AktenfuxConfig
 from aktenfux.routing_policy import RoutingDecision, assess_routing
 from aktenfux.schema import SidecarDocument
-from aktenfux.storage import markdown_path_for, sha256_stream
 
 
 class RoutingOutcome(StrEnum):
@@ -76,32 +74,10 @@ def _inspect_routing_pair(root: Path, pdf: Path, sidecar: Path) -> RoutingEntry 
     if decision == RoutingDecision.ARCHIVE_ELIGIBLE:
         return RoutingEntry(relative, RoutingOutcome.UNCHANGED, "no split evidence", document.id)
 
-    markdown_digest = None
-    markdown_seal = None
-    markdown = markdown_path_for(pdf)
     try:
-        markdown.lstat()
-    except FileNotFoundError:
-        pass
+        candidate = capture_candidate(root, pdf, verified)
     except OSError:
-        return RoutingEntry(relative, RoutingOutcome.INVALID, "Markdown could not be inspected", document.id)
-    else:
-        try:
-            with _open_archive_file(root, markdown) as stream:
-                markdown_digest = sha256_stream(stream)
-                markdown_seal = SourceSeal.from_stat(os.fstat(stream.fileno()))
-        except OSError:
-            return RoutingEntry(relative, RoutingOutcome.INVALID, "Markdown is unsafe or unreadable", document.id)
-    candidate = RouteCandidate(
-        archive_relative_path=relative,
-        document_id=document.id,
-        pdf_sha256=document.sha256.lower(),
-        sidecar_sha256=verified.sidecar_sha256,
-        markdown_sha256=markdown_digest,
-        pdf_seal=SourceSeal.from_stat(verified.pdf_snapshot),
-        sidecar_seal=SourceSeal.from_stat(verified.sidecar_snapshot),
-        markdown_seal=markdown_seal,
-    )
+        return RoutingEntry(relative, RoutingOutcome.INVALID, "Markdown is unsafe or unreadable", document.id)
     return RoutingEntry(
         relative, RoutingOutcome.DEFINITIVE, "sidecar requires splitting",
         document.id, candidate,

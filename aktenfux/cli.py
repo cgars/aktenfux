@@ -700,6 +700,66 @@ def reconcile_archive_routing(
 
 
 @app.command()
+def reconcile_archive_categories(
+    config_path: Optional[Path] = typer.Option(None, "--config", "-c"),
+    apply: bool = typer.Option(False, "--apply", help="Move candidates after a preview and confirmation."),
+    yes: bool = typer.Option(False, "--yes", help="Confirm the plan automatically with --apply."),
+) -> None:
+    """Preview or move misfiled archive pairs into their configured category folders."""
+    import yaml  # noqa: PLC0415
+
+    from aktenfux.archive_categories import apply_archive_categories, plan_archive_categories  # noqa: PLC0415
+    from aktenfux.archive_check import ArchiveCheckError  # noqa: PLC0415
+    from aktenfux.archive_routing_move import RoutingMoveError  # noqa: PLC0415
+    from aktenfux.config import load_config  # noqa: PLC0415
+
+    if yes and not apply:
+        err_console.print("--yes requires --apply.")
+        raise typer.Exit(2)
+    try:
+        config = load_config(config_path)
+    except (OSError, ValueError, TypeError, RuntimeError, yaml.YAMLError) as exc:
+        err_console.print("Archive category reconciliation could not read a valid configuration.")
+        raise typer.Exit(2) from exc
+    try:
+        plan = plan_archive_categories(config)
+    except (ArchiveCheckError, RoutingMoveError) as exc:
+        _print_untrusted_line("Archive category reconciliation could not start: ", exc)
+        raise typer.Exit(2) from exc
+
+    console.print(f"Ready to move or resume: {len(plan.candidates)}")
+    console.print(f"Findings requiring attention: {len(plan.blockers)}")
+    for candidate in plan.candidates:
+        source = ascii(candidate.archive_relative_path.as_posix())
+        target = ascii(candidate.destination_relative_path.as_posix())
+        console.print(f"  {source} -> {target}", markup=False, highlight=False, soft_wrap=True)
+    for blocker in plan.blockers:
+        path = ascii(blocker.relative_path.as_posix())[:500]
+        _print_untrusted_line("Skipped: ", f"{path} ({blocker.reason})")
+
+    failures = 0
+    if apply:
+        moved = 0
+        if plan.candidates:
+            if not yes and not typer.confirm(f"Move or resume {len(plan.candidates)} document(s) as shown?"):
+                console.print("Cancelled.")
+                return
+            try:
+                result = apply_archive_categories(plan, config)
+            except (ArchiveCheckError, RoutingMoveError) as exc:
+                _print_untrusted_line("Apply stopped: ", exc)
+                raise typer.Exit(1) from exc
+            moved = len(result.moved)
+            failures = len(result.failures)
+            for failure in result.failures:
+                _print_untrusted_line("Move failed: ", f"{ascii(failure.relative_path.as_posix())} ({failure.reason})")
+        console.print(f"Moved: {moved}")
+        console.print(f"Apply failures: {failures}")
+    if plan.blockers or failures:
+        raise typer.Exit(1)
+
+
+@app.command()
 def archive_check(
     config_path: Optional[Path] = typer.Option(None, "--config", "-c"),
     show_paths: bool = typer.Option(
@@ -754,6 +814,7 @@ def status(
     """Show document counts for each folder."""
     _setup_logging(verbose)
     cfg = _load_config(config_path, dry_run=None)
+    from aktenfux.archive_check import _CATEGORY_JOURNAL_DIR  # noqa: PLC0415
 
     def _count_pdfs(path: Path) -> int:
         if not path.exists():
@@ -764,7 +825,10 @@ def status(
     review_n = _count_pdfs(cfg.review_path)
     imported_n = _count_pdfs(cfg.imported_path)
     error_n = _count_pdfs(cfg.error_path)
-    archive_n = sum(1 for _ in cfg.archive_path.rglob("*.pdf")) if cfg.archive_path.exists() else 0
+    archive_n = sum(
+        1 for path in cfg.archive_path.rglob("*.pdf")
+        if path.relative_to(cfg.archive_path).parts[0] != _CATEGORY_JOURNAL_DIR
+    ) if cfg.archive_path.exists() else 0
 
     from rich.table import Table  # noqa: PLC0415
 

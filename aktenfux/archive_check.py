@@ -23,6 +23,7 @@ from aktenfux.storage import paths_overlap, sha256_stream, sidecar_path_for
 
 _MAX_SIDECAR_BYTES = 1024 * 1024
 _SHA256 = re.compile(r"[0-9a-fA-F]{64}")
+_CATEGORY_JOURNAL_DIR = ".archive-category-transition"
 
 
 class ArchiveCheckError(ValueError):
@@ -336,7 +337,8 @@ def scan_archive_pairs(
             if _is_link(metadata):
                 findings.append(ArchiveFinding(FindingKind.UNSAFE_ENTRY, entry.relative_to(root)))
             elif stat.S_ISDIR(metadata.st_mode):
-                directories.append(entry)
+                if entry != root / _CATEGORY_JOURNAL_DIR:
+                    directories.append(entry)
             elif suffix in {".json", ".pdf"}:
                 if stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1:
                     groups[_name_key(entry.stem)].append(entry)

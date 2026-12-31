@@ -1,4 +1,4 @@
-"""Recoverable, no-overwrite publication of approved Archive documents into Split."""
+"""Recoverable, no-overwrite publication of approved Archive documents."""
 from __future__ import annotations
 
 import hashlib
@@ -17,19 +17,22 @@ from pydantic import ValidationError
 
 from aktenfux import db
 from aktenfux.archive_check import (
+    _CATEGORY_JOURNAL_DIR,
     _MAX_SIDECAR_BYTES,
+    _category_findings,
     _check_directory,
     _is_link,
     _name_key,
     _open_archive_file,
     _same_snapshot,
+    VerifiedArchivePair,
     validate_archive_root,
 )
 from aktenfux.config import AktenfuxConfig
 from aktenfux.routing_policy import RoutingDecision, assess_routing
 from aktenfux.schema import SidecarDocument
 from aktenfux.split import _validate_lifecycle_root, _write_bytes_exclusive, _write_json_atomic
-from aktenfux.storage import paths_overlap, sha256_stream
+from aktenfux.storage import markdown_path_for, paths_overlap, sha256_stream
 
 _JOURNAL_DIR = ".archive-routing-transition"
 _JOURNAL_NAME = "transition-state.json"
@@ -72,10 +75,40 @@ class RouteCandidate:
     pdf_seal: SourceSeal = field(kw_only=True)
     sidecar_seal: SourceSeal = field(kw_only=True)
     markdown_seal: SourceSeal | None = field(default=None, kw_only=True)
+    category_destination: Path | None = field(default=None, kw_only=True)
 
     @property
-    def destination_name(self) -> str:
-        return self.archive_relative_path.name
+    def destination_relative_path(self) -> Path:
+        return self.category_destination or Path(self.archive_relative_path.name)
+
+
+def capture_candidate(
+    archive: Path, pdf: Path, verified: VerifiedArchivePair, *,
+    category_destination: Path | None = None,
+) -> RouteCandidate:
+    """Bind the verified pair and its optional Markdown to the proposed move."""
+    markdown_digest = None
+    markdown_seal = None
+    markdown = markdown_path_for(pdf)
+    try:
+        markdown.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        with _open_archive_file(archive, markdown) as stream:
+            markdown_digest = sha256_stream(stream)
+            markdown_seal = SourceSeal.from_stat(os.fstat(stream.fileno()))
+    return RouteCandidate(
+        archive_relative_path=pdf.relative_to(archive),
+        document_id=verified.document.id,
+        pdf_sha256=verified.document.sha256.lower(),
+        sidecar_sha256=verified.sidecar_sha256,
+        markdown_sha256=markdown_digest,
+        pdf_seal=SourceSeal.from_stat(verified.pdf_snapshot),
+        sidecar_seal=SourceSeal.from_stat(verified.sidecar_snapshot),
+        markdown_seal=markdown_seal,
+        category_destination=category_destination,
+    )
 
 
 @dataclass(frozen=True)
@@ -99,12 +132,17 @@ class _Journal:
 @dataclass(frozen=True)
 class _Move:
     archive: Path
-    split: Path
+    target_root: Path
     operation: Path
     journal: _Journal
     artifacts: tuple[_Artifact, ...]
     sidecar_bytes: bytes | None
     index_path: Path | None
+    allowed_categories: list[str]
+
+    @property
+    def target_directory(self) -> Path:
+        return self.artifacts[0].destination.parent
 
 
 def _valid_seal(seal: SourceSeal) -> bool:
@@ -115,17 +153,29 @@ def _valid_seal(seal: SourceSeal) -> bool:
     )
 
 
-def _validate_candidate_input(candidate: RouteCandidate) -> None:
-    relative = candidate.archive_relative_path
-    if (
-        relative.is_absolute() or relative.suffix != ".pdf"
-        or not relative.parts or len(relative.as_posix().encode("utf-8")) > 4096
-        or any(
+def _valid_relative_pdf(relative: Path) -> bool:
+    return (
+        not relative.is_absolute() and relative.suffix == ".pdf"
+        and len(relative.as_posix().encode("utf-8")) <= 4096
+        and _name_key(relative.parts[0]) != _name_key(_CATEGORY_JOURNAL_DIR)
+        and not any(
             part in {".", ".."} or part.endswith((".", " "))
             or PureWindowsPath(part).is_reserved()
             or any(character in '\\:<>|?*"\0' or ord(character) < 32 for character in part)
             for part in relative.parts
         )
+    )
+
+
+def _validate_candidate_input(candidate: RouteCandidate) -> None:
+    source = candidate.archive_relative_path
+    target = candidate.category_destination
+    if (
+        not _valid_relative_pdf(source)
+        or (target is not None and (
+            not _valid_relative_pdf(target) or len(target.parts) < 2
+            or target.name != source.name or _name_key(source.as_posix()) == _name_key(target.as_posix())
+        ))
         or not _DOCUMENT_ID.fullmatch(candidate.document_id)
         or not _HASH.fullmatch(candidate.pdf_sha256)
         or not _HASH.fullmatch(candidate.sidecar_sha256)
@@ -139,7 +189,7 @@ def _validate_candidate_input(candidate: RouteCandidate) -> None:
 
 
 def _candidate_payload(candidate: RouteCandidate) -> dict[str, object]:
-    return {
+    payload = {
         "archive_relative_path": candidate.archive_relative_path.as_posix(),
         "document_id": candidate.document_id,
         "pdf_sha256": candidate.pdf_sha256,
@@ -149,11 +199,14 @@ def _candidate_payload(candidate: RouteCandidate) -> dict[str, object]:
         "sidecar_seal": asdict(candidate.sidecar_seal),
         "markdown_seal": asdict(candidate.markdown_seal) if candidate.markdown_seal is not None else None,
     }
+    if candidate.category_destination is not None:
+        payload["category_destination"] = candidate.category_destination.as_posix()
+    return payload
 
 
-def _operation_name(pdf_name: str) -> str:
+def _operation_name(relative_path: str) -> str:
     # All variants of the same destination share a reservation.
-    return hashlib.sha256(_name_key(pdf_name).encode("utf-8")).hexdigest()
+    return hashlib.sha256(_name_key(relative_path).encode("utf-8")).hexdigest()
 
 
 def _roots(config: AktenfuxConfig) -> tuple[Path, Path]:
@@ -273,16 +326,16 @@ def _open_operation_file(root: Path, path: Path) -> AbstractContextManager[Binar
 
 
 def _discard_temporaries(move: _Move) -> None:
-    _check_directory(move.split, move.operation)
+    _check_directory(move.target_root, move.operation)
     for path in _temporary_artifacts(move.operation):
         path.unlink()
     _sync_directory(move.operation)
 
 
-def _read_journal(split: Path, operation: Path) -> _Journal | None:
+def _read_journal(target_root: Path, operation: Path) -> _Journal | None:
     if _metadata(operation) is None:
         return None
-    _check_directory(split, operation)
+    _check_directory(target_root, operation)
     path = operation / _JOURNAL_NAME
     if _metadata(path) is None:
         journal_temps = {
@@ -292,7 +345,7 @@ def _read_journal(split: Path, operation: Path) -> _Journal | None:
             raise RoutingMoveError("Archive routing staging has no journal.")
         return None
     try:
-        with _open_operation_file(split, path) as stream:
+        with _open_operation_file(target_root, path) as stream:
             value = json.loads(_read_bounded(stream, _JOURNAL_LIMIT), object_pairs_hook=_unique_json_fields)
         if type(value["version"]) is int and value["version"] == 1:
             raise RoutingMoveError("Archive routing journal version 1 has no source identity seals.")
@@ -305,6 +358,9 @@ def _read_journal(split: Path, operation: Path) -> _Journal | None:
             markdown_seal=(
                 SourceSeal(**paths["markdown_seal"]) if paths["markdown_seal"] is not None else None
             ),
+            category_destination=(
+                Path(paths["category_destination"]) if "category_destination" in paths else None
+            ),
         )
         _validate_candidate_input(candidate)
         journal = _Journal(candidate, value["sidecar_destination_hash"], value["phase"])
@@ -313,7 +369,10 @@ def _read_journal(split: Path, operation: Path) -> _Journal | None:
             or type(value["version"]) is not int
             or not _HASH.fullmatch(journal.sidecar_destination_hash)
             or journal.phase not in _PHASES
-            or operation.name != _operation_name(candidate.destination_name)
+            or (candidate.category_destination is not None) != (
+                operation.parent.name == _CATEGORY_JOURNAL_DIR
+            )
+            or operation.name != _operation_name(candidate.destination_relative_path.as_posix())
         ):
             raise RoutingMoveError("Archive routing journal is invalid.")
         return journal
@@ -332,21 +391,27 @@ def _journal_payload(journal: _Journal) -> dict[str, object]:
     }
 
 
-def list_pending_candidates(config: AktenfuxConfig) -> tuple[RouteCandidate, ...]:
+def list_pending_candidates(
+    config: AktenfuxConfig, *, categories: bool = False,
+) -> tuple[RouteCandidate, ...]:
     """Read validated journals without creating any recovery artifacts."""
     try:
-        _, split = _roots(config)
-        operations = split / _JOURNAL_DIR
+        if categories:
+            target_root = validate_archive_root(config)
+            operations = target_root / _CATEGORY_JOURNAL_DIR
+        else:
+            _, target_root = _roots(config)
+            operations = target_root / _JOURNAL_DIR
         if _metadata(operations) is None:
             return ()
-        _check_directory(split, operations)
+        _check_directory(target_root, operations)
         candidates = []
         for operation in sorted(operations.iterdir()):
             if operation.name == _LOCK_NAME:
                 continue
             if not _HASH.fullmatch(operation.name):
                 raise RoutingMoveError("Archive routing journal directory contains an unsafe entry.")
-            journal = _read_journal(split, operation)
+            journal = _read_journal(target_root, operation)
             if journal is not None:
                 candidates.append(journal.candidate)
         return tuple(candidates)
@@ -370,7 +435,10 @@ def is_archive_routing_pending(split: Path, pdf_name: str) -> bool:
         raise RoutingMoveError("Could not verify an archive routing destination reservation.") from exc
 
 
-def _read_sidecar(payload: bytes, path: Path, candidate: RouteCandidate) -> SidecarDocument:
+def _read_sidecar(
+    payload: bytes, path: Path, candidate: RouteCandidate,
+    archive: Path, allowed_categories: list[str],
+) -> SidecarDocument:
     try:
         document = SidecarDocument.model_validate_json(payload)
     except ValidationError as exc:
@@ -379,10 +447,21 @@ def _read_sidecar(payload: bytes, path: Path, candidate: RouteCandidate) -> Side
         document.id != candidate.document_id or document.status != "approved"
         or Path(document.current_path) != path
         or document.sha256.lower() != candidate.pdf_sha256
-        or document.split_operations
-        or assess_routing(document.document_integrity) != RoutingDecision.SPLIT_REQUIRED
     ):
-        raise RoutingMoveError("Archive routing sidecar identity, approval, or split evidence changed.")
+        raise RoutingMoveError("Archive routing sidecar identity or approval changed.")
+    decision = assess_routing(document.document_integrity)
+    if candidate.category_destination is None:
+        if document.split_operations or decision != RoutingDecision.SPLIT_REQUIRED:
+            raise RoutingMoveError("Archive routing split evidence changed.")
+    else:
+        findings = _category_findings(
+            archive, archive / candidate.archive_relative_path, document, allowed_categories,
+        )
+        if (
+            decision != RoutingDecision.ARCHIVE_ELIGIBLE
+            or not any(f.preview_relative_path == candidate.category_destination for f in findings)
+        ):
+            raise RoutingMoveError("Archive category or its configured destination changed.")
     return document
 
 
@@ -404,12 +483,13 @@ def _open_sealed_source(
 
 def _destination_sidecar(
     archive: Path, source: Path, destination: Path, candidate: RouteCandidate,
+    allowed_categories: list[str],
 ) -> bytes:
     with _open_sealed_source(archive, source.with_suffix(".json"), candidate.sidecar_seal) as stream:
         payload = _read_bounded(stream, _MAX_SIDECAR_BYTES)
     if hashlib.sha256(payload).hexdigest() != candidate.sidecar_sha256:
         raise RoutingMoveError("Source sidecar hash changed.")
-    _read_sidecar(payload, source, candidate)
+    _read_sidecar(payload, source, candidate, archive, allowed_categories)
     value = json.loads(payload, object_pairs_hook=_unique_json_fields)
     value["current_path"] = str(destination)
     updated = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -442,16 +522,43 @@ def _verify_source(move: _Move, artifact: _Artifact) -> os.stat_result | None:
     return initial
 
 
+def _check_category_directory(root: Path, directory: Path, *, create: bool = False) -> bool:
+    """Validate existing components and optionally create the exact missing directories."""
+    current = root
+    _check_directory(root, current)
+    for component in directory.relative_to(root).parts:
+        names = {path.name for path in current.iterdir() if _name_key(path.name) == _name_key(component)}
+        if names - {component}:
+            raise RoutingMoveError("Archive category directory has a case or Unicode collision.")
+        parent = current
+        current = parent / component
+        if not names:
+            if not create:
+                return False
+            current.mkdir(exist_ok=True)
+            _sync_directory(parent)
+        _check_directory(root, current)
+    return True
+
+
+def _target_directory_exists(move: _Move, *, create: bool = False) -> bool:
+    if move.journal.candidate.category_destination is not None:
+        return _check_category_directory(move.target_root, move.target_directory, create=create)
+    if _metadata(move.target_root) is None:
+        return False
+    _check_directory(move.target_root, move.target_directory)
+    return True
+
+
 def _verify_output(
     move: _Move, artifact: _Artifact, *, required: bool,
 ) -> SidecarDocument | None:
     destination = artifact.destination
     stage = artifact.stage
-    if _metadata(move.split) is not None:
-        _check_directory(move.split, move.split)
+    destination_exists = _target_directory_exists(move)
     if _metadata(move.operation) is not None:
-        _check_directory(move.split, move.operation)
-    target_stat = _metadata(destination)
+        _check_directory(move.target_root, move.operation)
+    target_stat = _metadata(destination) if destination_exists else None
     stage_stat = _metadata(stage)
     if artifact.destination_hash is None:
         if target_stat is not None or stage_stat is not None:
@@ -467,11 +574,11 @@ def _verify_output(
             and os.path.samestat(target_stat, stage_stat)
         ):
             raise RoutingMoveError("Archive routing destination collision.")
-        opener = _open_linked_file(move.split, destination, stage)
+        opener = _open_linked_file(move.target_root, destination, stage)
     elif target_stat is not None:
-        opener = _open_archive_file(move.split, destination)
+        opener = _open_archive_file(move.target_root, destination)
     elif stage_stat is not None:
-        opener = _open_operation_file(move.split, stage)
+        opener = _open_operation_file(move.target_root, stage)
     else:
         return
     with opener as stream:
@@ -480,16 +587,18 @@ def _verify_output(
     if digest != artifact.destination_hash:
         raise RoutingMoveError("Archive routing staged or published artifact hash mismatch.")
     if payload is not None:
-        return _read_sidecar(payload, move.artifacts[0].destination, move.journal.candidate)
+        return _read_sidecar(
+            payload, move.artifacts[0].destination, move.journal.candidate,
+            move.archive, move.allowed_categories,
+        )
     return None
 
 
 def _verify_destinations(move: _Move, *, required: bool) -> None:
-    if _metadata(move.split) is not None:
+    if _target_directory_exists(move):
         allowed = {artifact.destination.name for artifact in move.artifacts}
         stem = move.artifacts[0].destination.stem
-        _check_directory(move.split, move.split)
-        if _matching_names(move.split, stem) - allowed:
+        if _matching_names(move.target_directory, stem) - allowed:
             raise RoutingMoveError("Archive routing destination collision.")
     for artifact in move.artifacts:
         _verify_output(move, artifact, required=required)
@@ -519,23 +628,33 @@ def _preflight(
     candidate: RouteCandidate, config: AktenfuxConfig, *, validate_index: bool = False,
 ) -> tuple[_Move, bool]:
     _validate_candidate_input(candidate)
-    archive, split = _roots(config)
-    operation = split / _JOURNAL_DIR / _operation_name(candidate.destination_name)
+    if candidate.category_destination is None:
+        archive, target_root = _roots(config)
+        staging = _JOURNAL_DIR
+    else:
+        _check_directory(config.base_dir, config.base_dir)
+        archive = target_root = validate_archive_root(config)
+        staging = _CATEGORY_JOURNAL_DIR
+        _check_category_directory(archive, archive / staging)
+    relative = candidate.destination_relative_path
+    operation = target_root / staging / _operation_name(relative.as_posix())
     if _metadata(operation.parent) is not None:
-        _check_directory(split, operation.parent)
-    journal = _read_journal(split, operation)
+        _check_directory(target_root, operation.parent)
+    journal = _read_journal(target_root, operation)
     if journal is not None and journal.candidate != candidate:
         raise RoutingMoveError("Archive routing candidate differs from the pending journal.")
     established = journal is not None
     source = archive / candidate.archive_relative_path
-    destination = split / candidate.destination_name
+    destination = target_root / relative
     _check_directory(archive, source.parent)
     if _matching_names(source.parent, source.stem) - {source.with_suffix(s).name for s in _SUFFIXES}:
         raise RoutingMoveError("Archive routing source has ambiguous companions.")
 
     sidecar = None
     if _metadata(source.with_suffix(".json")) is not None:
-        sidecar = _destination_sidecar(archive, source, destination, candidate)
+        sidecar = _destination_sidecar(
+            archive, source, destination, candidate, config.allowed_top_level_categories,
+        )
     if sidecar is None and (journal is None or journal.phase == "publishing"):
         raise RoutingMoveError("Archive routing source sidecar disappeared.")
     if sidecar is not None:
@@ -558,7 +677,10 @@ def _preflight(
         for suffix in _SUFFIXES
     )
     index_path = _index_path(config) if validate_index else None
-    move = _Move(archive, split, operation, journal, artifacts, sidecar, index_path)
+    move = _Move(
+        archive, target_root, operation, journal, artifacts, sidecar, index_path,
+        config.allowed_top_level_categories,
+    )
     for artifact in artifacts:
         _verify_source(move, artifact)
     _verify_destinations(move, required=journal.phase != "publishing")
@@ -587,13 +709,16 @@ def _sync_directory(path: Path) -> None:
 
 
 @contextmanager
-def _lock_operations(split: Path) -> Iterator[None]:
+def _lock_operations(target_root: Path, staging: str = _JOURNAL_DIR) -> Iterator[None]:
     """Serialize mutating actors without leaving a stale lock after process death."""
-    operations = split / _JOURNAL_DIR
-    for directory in (split, operations):
-        directory.mkdir(exist_ok=True)
-        _check_directory(split, directory)
-        _sync_directory(directory.parent)
+    operations = target_root / staging
+    if staging == _CATEGORY_JOURNAL_DIR:
+        _check_category_directory(target_root, operations, create=True)
+    else:
+        for directory in (target_root, operations):
+            directory.mkdir(exist_ok=True)
+            _check_directory(target_root, directory)
+            _sync_directory(directory.parent)
     lock = operations / _LOCK_NAME
     initial = _metadata(lock)
     if initial is not None and not _regular(initial):
@@ -601,7 +726,7 @@ def _lock_operations(split: Path) -> Iterator[None]:
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     fd = os.open(lock, flags, 0o600)
     try:
-        _check_directory(split, operations)
+        _check_directory(target_root, operations)
         opened = os.fstat(fd)
         on_disk = lock.lstat()
         if not (_regular(opened) and _regular(on_disk) and os.path.samestat(opened, on_disk)):
@@ -625,7 +750,7 @@ def _lock_operations(split: Path) -> Iterator[None]:
 
 
 def _persist_phase(move: _Move, phase: str) -> None:
-    _check_directory(move.split, move.operation)
+    _check_directory(move.target_root, move.operation)
     journal_path = move.operation / _JOURNAL_NAME
     _write_json_atomic(
         journal_path, _journal_payload(_Journal(
@@ -636,9 +761,9 @@ def _persist_phase(move: _Move, phase: str) -> None:
 
 
 def _start(move: _Move) -> None:
-    _check_directory(move.split, move.operation.parent)
+    _check_directory(move.target_root, move.operation.parent)
     move.operation.mkdir(exist_ok=True)
-    _check_directory(move.split, move.operation)
+    _check_directory(move.target_root, move.operation)
     _sync_directory(move.operation.parent)
     _discard_temporaries(move)
     journal_path = move.operation / _JOURNAL_NAME
@@ -648,7 +773,7 @@ def _start(move: _Move) -> None:
 
 
 def _stage(move: _Move, artifact: _Artifact) -> None:
-    _check_directory(move.split, move.operation)
+    _check_directory(move.target_root, move.operation)
     _source_metadata(move, artifact)
     if artifact.destination_hash is None or _metadata(artifact.stage) is not None:
         return
@@ -672,9 +797,9 @@ def _publish(move: _Move, artifact: _Artifact) -> None:
         raise RoutingMoveError("Archive routing destination collision.") from exc
     except (OSError, NotImplementedError) as exc:
         raise RoutingMoveError(
-            "Archive routing publication needs exclusive hard links in Split. Archive originals remain."
+            "Archive routing publication needs exclusive hard links at the destination. Archive originals remain."
         ) from exc
-    _sync_directory(move.split)
+    _sync_directory(move.target_directory)
     _verify_output(move, artifact, required=True)
 
 
@@ -716,10 +841,10 @@ def _finalize(move: _Move) -> None:
 
 
 def move_candidate(candidate: RouteCandidate, config: AktenfuxConfig) -> None:
-    """Publish a validated direct Split pair, then clean only the verified Archive originals."""
+    """Publish a validated pair, then clean only the verified Archive originals."""
     try:
         initial, _ = _preflight(candidate, config, validate_index=True)
-        with _lock_operations(initial.split):
+        with _lock_operations(initial.target_root, initial.operation.parent.name):
             move, established = _preflight(candidate, config, validate_index=True)
             if established:
                 _discard_temporaries(move)
@@ -730,12 +855,13 @@ def move_candidate(candidate: RouteCandidate, config: AktenfuxConfig) -> None:
                     _stage(move, artifact)
                 for artifact in move.artifacts:
                     _verify_source(move, artifact)
+                _target_directory_exists(move, create=True)
                 for artifact in move.artifacts:
                     for original in move.artifacts:
                         _source_metadata(move, original)
                     _publish(move, artifact)
                 _verify_destinations(move, required=True)
-                _sync_directory(move.split)
+                _sync_directory(move.target_directory)
                 for artifact in move.artifacts:
                     _source_metadata(move, artifact)
                 _persist_phase(move, "cleaning")

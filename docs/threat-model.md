@@ -196,6 +196,16 @@ The current implementation includes useful controls:
   journals inside `_Split`. Ambiguous evidence and unverifiable artifacts
   produce findings without moving their documents. The recovery path verifies
   retained targets before removing archive sources.
+- `afu reconcile-archive-categories` uses the category preview for verified
+  archive pairs and requires confirmation before mutation. The move rechecks
+  source seals, configured folders and destination collisions. A separate
+  Archive-local lock and journal serialize this command's writers. Publication
+  requires exclusive hard links; cleanup requires verified output. Recovery
+  staging contains private document copies and must stay inside the local
+  archive and its backups. The inventory excludes staging, but may report a
+  partially published pair until recovery. The lock does not coordinate
+  external sync clients or general archive approval. Run this command against
+  a quiet archive.
 - `afu split-suggest` and `POST /api/split/suggest` are read-only for Aktenfux storage: they validate one `_Split` source snapshot, pass bounded page evidence through the inference boundary, and return bounded advisory candidates/warnings only;
 - `afu split` requires explicit boundaries and confirmation, revalidates source
   identity (document ID, sidecar/PDF SHA-256, page count, boundaries), validates
