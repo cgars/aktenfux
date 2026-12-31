@@ -83,6 +83,12 @@ The sidecar is Aktenfux's authoritative record of what it believes about a docum
 the archive. It also checks the configured category and reports where a verified
 document could go if the proposed location is free and unambiguous.
 
+`afu reconcile-archive-categories` uses that proposal to put the PDF and its
+card into the right folder after you confirm. It brings along any Markdown
+notes. The command keeps a record during the move so it can finish after an
+interruption. If the card has no valid category or another file already uses
+the proposed name, it leaves the document in place for you to review.
+
 `afu reconcile-archive-routing` looks for archive cards that already say a PDF
 should be split. It shows where the files would go. If you confirm, it moves
 the eligible files together into the splitting tray and keeps a record that
